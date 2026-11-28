@@ -3,6 +3,7 @@ import type {
   ComponentView,
   HostMessage,
   NativeStatusView,
+  PluginView,
   SettingsState,
   SettingsView,
   WebviewCommand,
@@ -37,6 +38,7 @@ let captchaLeft = 0;
 let lyricsDetailsOpen = false;
 let cacheConfirm = false;
 let captchaTimer: ReturnType<typeof setInterval> | undefined;
+let spectrumInputTimer: ReturnType<typeof setTimeout> | undefined;
 
 const TABS: Array<{ key: string; label: string; icon: string }> = [
   { key: "account", label: "账号", icon: "account" },
@@ -44,13 +46,14 @@ const TABS: Array<{ key: string; label: string; icon: string }> = [
   { key: "quality", label: "音质与下载", icon: "verified" },
   { key: "general", label: "常规", icon: "settings" },
   { key: "playback", label: "播放", icon: "play" },
+  { key: "plugins", label: "插件", icon: "puzzle" },
   { key: "components", label: "组件", icon: "puzzle" },
 ];
 
 function boot(): void {
   app.innerHTML = `<div class="settings">
     <div class="set-wrap">
-      <div class="set-head">${logo ? `<img src="${esc(logo)}" alt="">` : ""}<h1>网易云音乐设置</h1><span class="ver" id="set-ver"></span><span class="spacer"></span><button class="btn small" data-act="openVscodeSettings">${icon("external", 11)} VS Code 设置</button></div>
+      <div class="set-head"><button class="icon-btn set-back" data-act="back" title="返回">${icon("back", 16)}</button>${logo ? `<img src="${esc(logo)}" alt="">` : ""}<h1>网易云音乐设置</h1><span class="ver" id="set-ver"></span><span class="spacer"></span><button class="btn small" data-act="openVscodeSettings">${icon("external", 11)} VS Code 设置</button></div>
       <div class="set-tabs" id="set-tabs"></div>
       <div id="set-content"></div>
     </div>
@@ -59,6 +62,7 @@ function boot(): void {
   <div id="modal-root"></div>`;
   document.addEventListener("click", onClick, true);
   document.addEventListener("change", onChange, true);
+  document.addEventListener("input", onInput, true);
 document.addEventListener("toggle", (event) => {
   const target = event.target as HTMLElement | null;
   if (target?.classList.contains("lyrics-details")) lyricsDetailsOpen = target.hasAttribute("open");
@@ -78,6 +82,9 @@ function onClick(event: Event): void {
   if (!el) return;
   const act = el.dataset.act ?? "";
   switch (act) {
+    case "back":
+      send("back");
+      break;
     case "tab":
       tab = el.dataset.tab ?? "account";
       render();
@@ -88,6 +95,38 @@ function onClick(event: Event): void {
       break;
     case "downloadQuality":
       send("downloadQuality", { quality: el.dataset.quality });
+      break;
+    case "installPlugin":
+      send("installPlugin", { id: el.dataset.id });
+      break;
+    case "setPluginEnabled":
+      send("setPluginEnabled", { id: el.dataset.id, enabled: el.dataset.enabled === "1" });
+      break;
+    case "removePlugin":
+      send("removePlugin", { id: el.dataset.id });
+      break;
+    case "choosePlugin":
+      send("choosePlugin");
+      break;
+    case "choosePluginFolder":
+      send("choosePluginFolder");
+      break;
+    case "createPluginTemplate":
+      send("createPluginTemplate");
+      break;
+    case "openPluginDocs":
+      send("openPluginDocs");
+      break;
+    case "closePluginSettings":
+      qs<HTMLElement>("#modal-root")!.innerHTML = "";
+      break;
+    case "openPluginSettings": {
+      const plugin = (state?.plugins ?? []).find((item) => item.id === el.dataset.id);
+      if (plugin) showPluginSettings(plugin);
+      break;
+    }
+    case "openPluginDir":
+      send("openPluginDir", { id: el.dataset.id });
       break;
     case "toggleConfig": {
       const key = el.dataset.key ?? "";
@@ -321,6 +360,48 @@ function onChange(event: Event): void {
   send("setConfig", { key: target.dataset.config, value });
 }
 
+function spectrumHint(key: string, value: number): string {
+  if (key === "spectrum.height") return `${value} px`;
+  if (key === "spectrum.lineWidth") return `${value.toFixed(1)} px`;
+  if (key === "spectrum.sensitivity") return `${value.toFixed(1)}×`;
+  return String(value);
+}
+
+function onInput(event: Event): void {
+  const target = event.target as HTMLInputElement | null;
+  if (!(target instanceof HTMLInputElement) || target.type !== "range") return;
+  const key = target.dataset.config ?? "";
+  if (!key.startsWith("spectrum.")) return;
+  const value = Number(target.value);
+  const hint = target.nextElementSibling as HTMLElement | null;
+  if (hint?.classList.contains("hint")) hint.textContent = spectrumHint(key, value);
+  if (spectrumInputTimer) clearTimeout(spectrumInputTimer);
+  spectrumInputTimer = setTimeout(() => send("setConfig", { key, value }), 80);
+}
+
+function updateSpectrumSettingsUi(): void {
+  const current = settings;
+  if (!current) return;
+  document.querySelectorAll<HTMLInputElement>('[data-config^="spectrum."]').forEach((input) => {
+    const key = input.dataset.config ?? "";
+    let value = 0;
+    if (key === "spectrum.height") value = current.spectrumHeight;
+    else if (key === "spectrum.lineWidth") value = current.spectrumLineWidth;
+    else if (key === "spectrum.sensitivity") value = current.spectrumSensitivity;
+    if (document.activeElement !== input) input.value = String(value);
+    const hint = input.nextElementSibling as HTMLElement | null;
+    if (hint?.classList.contains("hint")) hint.textContent = spectrumHint(key, value);
+  });
+  const scale = document.querySelector<HTMLSelectElement>('[data-config="spectrum.scale"]');
+  if (scale) scale.value = current.spectrumScale;
+  document.querySelectorAll<HTMLButtonElement>('[data-act="toggleConfig"][data-key^="spectrum."]').forEach((button) => {
+    const key = button.dataset.key ?? "";
+    const enabled = key === "spectrum.enabled" ? current.spectrumEnabled : key === "spectrum.stripes" ? current.spectrumStripes : false;
+    button.classList.toggle("on", enabled);
+    button.dataset.value = String(enabled);
+  });
+}
+
 // --------------------------------------------------------------------- render
 
 function render(): void {
@@ -328,8 +409,9 @@ function render(): void {
   const version = qs("#set-ver");
   if (version) version.textContent = `v${state.version} · ${state.platform}/${state.arch}`;
   const tabs = qs("#set-tabs");
+  const visibleTabs = TABS;
   if (tabs) {
-    tabs.innerHTML = TABS.map(
+    tabs.innerHTML = visibleTabs.map(
       (item) => `<button class="set-tab ${tab === item.key ? "active" : ""}" data-act="tab" data-tab="${item.key}">${item.label}</button>`,
     ).join("");
   }
@@ -347,6 +429,9 @@ function render(): void {
       break;
     case "playback":
       content.innerHTML = renderPlayback();
+      break;
+    case "plugins":
+      content.innerHTML = renderPlugins();
       break;
     case "quality":
       content.innerHTML = renderQuality();
@@ -574,6 +659,77 @@ function qualityRow(key: string, label: string, description: string, tier: strin
   </div>`;
 }
 
+function showPluginSettings(plugin: PluginView): void {
+  const host = qs<HTMLElement>("#modal-root");
+  if (!host) return;
+  const fields = plugin.settings.length
+    ? plugin.settings
+        .map((setting) => {
+          const key = esc(setting.key);
+          if (setting.type === "boolean") {
+            return `<label class="plugin-setting-row"><span>${esc(setting.label)}</span><input type="checkbox" data-plugin-setting="${key}" ${setting.value ? "checked" : ""}></label>`;
+          }
+          if (setting.type === "select") {
+            const options = (setting.options ?? []).map((option) => `<option value="${esc(option.value)}" ${String(setting.value) === option.value ? "selected" : ""}>${esc(option.label)}</option>`).join("");
+            return `<label class="plugin-setting-row"><span>${esc(setting.label)}</span><select data-plugin-setting="${key}">${options}</select></label>`;
+          }
+          if (setting.type === "number") {
+            return `<label class="plugin-setting-row"><span>${esc(setting.label)}</span><input type="number" data-plugin-setting="${key}" value="${esc(setting.value)}" ${setting.min !== undefined ? `min="${setting.min}"` : ""} ${setting.max !== undefined ? `max="${setting.max}"` : ""} ${setting.step !== undefined ? `step="${setting.step}"` : ""}></label>`;
+          }
+          return `<label class="plugin-setting-row"><span>${esc(setting.label)}</span><input type="text" data-plugin-setting="${key}" value="${esc(setting.value)}"></label>`;
+        })
+        .join("")
+    : `<div class="muted">该插件没有可配置项</div>`;
+  host.innerHTML = `<div class="plugin-settings-backdrop" data-act="closePluginSettings">
+    <div class="plugin-settings-modal" data-act="noop">
+      <div class="plugin-settings-head"><b>${esc(plugin.name)} 设置</b><button class="icon-btn" data-act="closePluginSettings" title="关闭">×</button></div>
+      <div class="plugin-settings-body">${fields}</div>
+      <div class="plugin-settings-foot">修改后立即生效</div>
+    </div>
+  </div>`;
+  host.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-plugin-setting]").forEach((input) => {
+    input.addEventListener("input", () => {
+      const key = input.dataset.pluginSetting ?? "";
+      const current = plugin.settings.find((item) => item.key === key);
+      if (!current) return;
+      let value: string | number | boolean = (input as HTMLInputElement).type === "checkbox" ? (input as HTMLInputElement).checked : input.value;
+      if (current.type === "number") {
+        let num = Number(input.value);
+        if (!Number.isFinite(num)) num = Number(current.default ?? 0);
+        if (typeof current.min === "number") num = Math.max(current.min, num);
+        if (typeof current.max === "number") num = Math.min(current.max, num);
+        value = num;
+        input.value = String(num);
+      }
+      current.value = value;
+      send("setPluginSetting", { id: plugin.id, key, value });
+    });
+  });
+}
+
+function renderPlugins(): string {
+  const items = state?.plugins ?? [];
+  const cards = items.map((plugin) => {
+    const status = plugin.installed ? (plugin.enabled ? "已启用" : "已禁用") : "未下载";
+    const actions = plugin.installed
+      ? `<button class="btn small" data-act="openPluginSettings" data-id="${esc(plugin.id)}">设置</button><button class="btn small" data-act="openPluginDir" data-id="${esc(plugin.id)}">打开目录</button>
+         <button class="btn small" data-act="setPluginEnabled" data-id="${esc(plugin.id)}" data-enabled="${plugin.enabled ? "0" : "1"}">${plugin.enabled ? "禁用" : "启用"}</button>
+         <button class="btn small" data-act="removePlugin" data-id="${esc(plugin.id)}">卸载</button>`
+      : `<button class="btn small primary" data-act="installPlugin" data-id="${esc(plugin.id)}">下载</button>`;
+    return `<div class="set-row">
+      <div><div class="label">${esc(plugin.name)} <span class="muted tiny">v${esc(plugin.version)}</span> ${plugin.builtin ? '<span class="pill">内置</span>' : ""}</div>
+      <div class="hint">${esc(plugin.description)}<br>${status}${plugin.features.length ? ` · ${plugin.features.map((f) => esc(f)).join(" / ")}` : ""}</div></div>
+      <div class="control">${actions}</div>
+    </div>`;
+  }).join("");
+  return `<div class="set-card"><div class="set-card-head"><div class="t">插件</div><div class="d">下载、启用或卸载可选功能；插件包也可以从本地文件夹/zip 安装</div><div class="d">插件目录：${esc(state?.pluginsDir ?? "")}</div></div>
+    ${cards || `<div class="empty">还没有可用插件</div>`}
+    <div class="set-row"><div><div class="label">从模板创建</div><div class="hint">生成带 plugin.json、webview.js、style.css 的插件目录，可直接编辑</div></div><div class="control"><button class="btn small" data-act="createPluginTemplate">创建插件模板</button></div></div>
+    <div class="set-row"><div><div class="label">使用文档</div><div class="hint">插件包结构、plugin.json 字段、AI 生成指令与安装方法</div></div><div class="control"><button class="btn small" data-act="openPluginDocs">打开插件开发文档</button><button class="btn small" data-act="openPluginDir">打开公共目录</button></div></div>
+    <div class="set-row"><div><div class="label">本地安装</div><div class="hint">选择打包好的 .zip 插件包，或包含 plugin.json 的文件夹</div></div><div class="control"><button class="btn small" data-act="choosePlugin">选择插件 zip</button><button class="btn small" data-act="choosePluginFolder">选择插件文件夹</button></div></div>
+  </div>`;
+}
+
 function renderQuality(): string {
   const cfg = settings!;
   const options = state?.qualityOptions ?? [];
@@ -642,8 +798,9 @@ function sidebarItemRows(): string {
     ["account", "账号详细"],
     ["recommend", "推荐"], ["featured", "精选"], ["podcast", "播客"], ["roam", "漫游"],
     ["following", "关注"], ["friends", "好友"], ["all", "全部音乐"], ["liked", "我喜欢的音乐"],
-    ["recent", "最近播放"], ["collections", "我的收藏"], ["downloads", "下载管理"],
+    ["recent", "最近播放"], ["downloads", "下载管理"],
     ["local", "本地音乐"], ["cloud", "我的音乐网盘"], ["created", "创建的歌单"], ["subscribed", "收藏的歌单"],
+    ["albums", "收藏的专辑"],
   ];
   const visible = new Set(state?.sidebarVisible ?? items.map(([key]) => key));
   return `<div class="set-card headless" style="margin:0;border:0;border-top:1px solid var(--border);border-radius:0"><div class="set-card-head"><div class="t">侧边栏按钮</div><div class="d">勾选后在侧边栏显示；取消勾选即隐藏</div></div>
@@ -682,7 +839,6 @@ function immersiveRows(): string {
   const cfg = settings!;
   return `<div class="set-card headless" style="margin:0;border:0;border-top:1px solid var(--border);border-radius:0"><div class="set-card-head"><div class="t">沉浸歌词</div><div class="d">侧边栏、频谱、歌词样式与偏移</div></div>
     ${switchRow("进入沉浸歌词时自动隐藏侧边栏", "新用户默认开启；返回普通歌曲页时恢复侧边栏", "immersive.autoHideSidebar", cfg.immersiveAutoHide)}
-    ${switchRow("显示频谱", "在沉浸歌词界面显示音频频谱", "immersive.spectrum", cfg.immersiveSpectrum)}
     ${switchRow("启用歌词设置", "在歌曲详细页普通歌词栏右下角显示紧凑的偏移调节", "immersive.lyricSettings", cfg.immersiveLyricSettings)}
     <div class="set-row"><div><div class="label">歌词字体</div><div class="hint">支持系统字体名称</div></div><div class="control"><input type="text" data-config="immersive.font" value="${esc(cfg.immersiveFont)}" style="width:220px" /></div></div>
     <div class="set-row"><div><div class="label">字体颜色</div><div class="hint">沉浸歌词主文字颜色</div></div><div class="control"><input type="color" data-config="immersive.color" value="${esc(cfg.immersiveColor)}" /></div></div>
@@ -837,10 +993,19 @@ window.addEventListener("message", (event: MessageEvent<HostMessage>) => {
       render();
       if (modal) renderModal();
       break;
+    case "plugins":
+      if (state) state.plugins = msg.items;
+      if (tab === "plugins") render();
+      break;
+    case "spectrumPlugin":
+      if (state) state.spectrumPluginEnabled = msg.enabled;
+      if (tab === "plugins" || tab === "spectrum") render();
+      break;
     case "settings":
       settings = msg.settings;
       if (state) state.settings = msg.settings;
-      if (tab === "account" || tab === "general" || tab === "system" || tab === "playback" || tab === "quality" || tab === "components") render();
+      if (tab === "spectrum") updateSpectrumSettingsUi();
+      else if (tab === "account" || tab === "general" || tab === "system" || tab === "playback" || tab === "quality" || tab === "components") render();
       break;
     case "account":
       account = msg.account;

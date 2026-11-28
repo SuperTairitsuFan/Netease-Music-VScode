@@ -564,6 +564,24 @@ export class NeteaseClient {
       .map((item) => ({ id: Number(item.id), name: item.name ?? "" }));
   }
 
+  async albumSublist(limit = 100, offset = 0): Promise<{ albums: import("./types").AlbumRef[]; count: number }> {
+    if (!this.isLoggedIn()) return { albums: [], count: 0 };
+    const data = await this.http.post<{ code: number; data?: any[]; count?: number }>("/api/album/sublist", {
+      limit,
+      offset,
+    });
+    if (data.code === 301) return { albums: [], count: 0 };
+    requireOk(data, "获取收藏专辑");
+    const albums = asArray(data.data)
+      .filter((item) => item && Number.isFinite(Number(item.id)) && Number(item.id) > 0)
+      .map((item) => ({
+        id: Number(item.id),
+        name: String(item.name ?? ""),
+        picUrl: String(item.picUrl ?? item.blurPicUrl ?? ""),
+      }));
+    return { albums, count: Number(data.count ?? albums.length) };
+  }
+
   async artistDetail(id: number): Promise<ArtistDetail> {
     const [detail, songs] = await Promise.all([
       this.http.post<{ code: number; artist?: any }>(`/api/v1/artist/${id}`, {}),

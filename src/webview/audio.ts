@@ -41,6 +41,10 @@ export class AudioEngine {
   private spectrumTimer?: ReturnType<typeof setInterval>;
   private spectrumAnalyser?: AnalyserNode;
   private spectrumData?: Uint8Array;
+  private nativeSpectrumCtx?: AudioContext;
+  private nativeSpectrumSource?: AudioBufferSourceNode;
+  private nativeSpectrumTimer?: ReturnType<typeof setInterval>;
+  private nativeSpectrumActive = false;
 
   constructor(private readonly send: Send, private readonly onSpectrum?: (bands: number[]) => void) {
     this.audio.preload = "auto";
@@ -74,16 +78,19 @@ export class AudioEngine {
       case "pause":
         this.nativePaused = true;
         this.audio.pause();
+        void this.nativeSpectrumCtx?.suspend().catch(() => undefined);
         break;
       case "play":
         this.nativePaused = false;
         this.audio.muted = false;
+        void this.nativeSpectrumCtx?.resume().catch(() => undefined);
         void this.audio.play().catch((err: Error) => {
           this.send({ type: "loadError", message: `无法恢复播放：${err.message}` });
         });
         break;
       case "stop":
         this.nativePaused = false;
+        this.stopNativeSpectrum();
         this.stopInternal();
         break;
       case "seek":
@@ -247,6 +254,7 @@ export class AudioEngine {
         integer,
       });
       await this.waitNativeReady(request.song.id, 8000);
+      this.startNativeSpectrum(decoded, request.position);
 
       const channels = decoded.numberOfChannels;
       let seq = 0;
@@ -312,6 +320,73 @@ export class AudioEngine {
     }
   }
 
+  private startNativeSpectrum(buffer: AudioBuffer, position: number): void {
+    this.stopNativeSpectrum();
+    try {
+      const Ctor = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!Ctor) {
+        this.send({ type: "spectrumLocalError", message: "AudioContext 不可用" });
+        return;
+      }
+      const ctx = new Ctor();
+      void ctx.resume().catch(() => undefined);
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 8192;
+      analyser.smoothingTimeConstant = 0.8;
+      const silent = ctx.createGain();
+      silent.gain.value = 0;
+      source.connect(analyser);
+      analyser.connect(silent);
+      silent.connect(ctx.destination);
+      const offset = Math.max(0, Math.min(buffer.duration - 0.02, position));
+      source.start(0, offset);
+      this.nativeSpectrumCtx = ctx;
+      this.nativeSpectrumSource = source;
+      this.nativeSpectrumActive = true;
+      this.send({ type: "spectrumLocalActive", active: true });
+      const data = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
+      const rate = ctx.sampleRate;
+      const top = Math.min(20000, rate * 0.48);
+      this.nativeSpectrumTimer = setInterval(() => {
+        analyser.getByteFrequencyData(data as Uint8Array<ArrayBuffer>);
+        const bands = new Array<number>(72);
+        for (let i = 0; i < bands.length; i += 1) {
+          const f0 = 20 * Math.pow(top / 20, i / bands.length);
+          const f1 = 20 * Math.pow(top / 20, (i + 1) / bands.length);
+          const k0 = Math.max(1, Math.floor((f0 / rate) * analyser.fftSize));
+          const k1 = Math.min(data.length - 1, Math.max(k0 + 1, Math.ceil((f1 / rate) * analyser.fftSize)));
+          // 每个横坐标只取自己窄频段内的峰值，不做低频平均。
+          let peak = 0;
+          for (let k = k0; k < k1; k += 1) peak = Math.max(peak, data[k]);
+          bands[i] = Math.min(1, peak / 255);
+        }
+        if (this.nativeSpectrumActive) this.send({ type: "spectrumLocal", bands });
+      }, 16);
+    } catch (err) {
+      this.stopNativeSpectrum();
+      this.send({ type: "spectrumLocalError", message: (err as Error).message || String(err) });
+    }
+  }
+
+  private stopNativeSpectrum(): void {
+    if (this.nativeSpectrumTimer) clearInterval(this.nativeSpectrumTimer);
+    this.nativeSpectrumTimer = undefined;
+    try {
+      this.nativeSpectrumSource?.stop();
+    } catch {
+      /* already stopped */
+    }
+    this.nativeSpectrumSource = undefined;
+    void this.nativeSpectrumCtx?.close().catch(() => undefined);
+    this.nativeSpectrumCtx = undefined;
+    if (this.nativeSpectrumActive) {
+      this.nativeSpectrumActive = false;
+      this.send({ type: "spectrumLocalActive", active: false });
+    }
+  }
+
   private startSpectrum(): void {
     if (this.spectrumTimer || !this.onSpectrum) return;
     const capture = (this.audio as HTMLAudioElement & { captureStream?: () => MediaStream }).captureStream;
@@ -319,12 +394,15 @@ export class AudioEngine {
     try {
       const stream = capture.call(this.audio);
       const Ctor = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!Ctor) return;
+      if (!Ctor) {
+        this.send({ type: "spectrumLocalError", message: "AudioContext 不可用" });
+        return;
+      }
       const ctx = new Ctor();
       const source = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
-      analyser.fftSize = 2048;
-      analyser.smoothingTimeConstant = 0.45;
+      analyser.fftSize = 8192;
+      analyser.smoothingTimeConstant = 0.8;
       source.connect(analyser);
       this.spectrumAnalyser = analyser;
       this.spectrumData = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
@@ -334,19 +412,19 @@ export class AudioEngine {
         const data = this.spectrumData;
         if (!analyserNode || !data || !this.onSpectrum) return;
         analyserNode.getByteFrequencyData(data as Uint8Array<ArrayBuffer>);
-        const bands = new Array<number>(48);
-        const top = Math.min(16000, rate * 0.475);
+        const bands = new Array<number>(72);
+        const top = Math.min(20000, rate * 0.48);
         for (let i = 0; i < bands.length; i += 1) {
-          const f0 = 30 * Math.pow(top / 30, i / bands.length);
-          const f1 = 30 * Math.pow(top / 30, (i + 1) / bands.length);
+          const f0 = 20 * Math.pow(top / 20, i / bands.length);
+          const f1 = 20 * Math.pow(top / 20, (i + 1) / bands.length);
           const k0 = Math.max(1, Math.floor((f0 / rate) * analyserNode.fftSize));
           const k1 = Math.min(data.length - 1, Math.max(k0 + 1, Math.ceil((f1 / rate) * analyserNode.fftSize)));
-          let sum = 0;
-          for (let k = k0; k < k1; k += 1) sum += data[k];
-          bands[i] = Math.min(1, sum / Math.max(1, k1 - k0) / 255);
+          let peak = 0;
+          for (let k = k0; k < k1; k += 1) peak = Math.max(peak, data[k]);
+          bands[i] = Math.min(1, peak / 255);
         }
         this.onSpectrum(bands);
-      }, 33);
+      }, 16);
     } catch {
       this.stopSpectrum();
     }
@@ -421,6 +499,7 @@ export class AudioEngine {
   }
 
   private stopInternal(): void {
+    this.stopNativeSpectrum();
     this.stopSpectrum();
     this.nativeAbort = true;
     const waiter = this.nativeWaiter;

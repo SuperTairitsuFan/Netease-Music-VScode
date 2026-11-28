@@ -857,7 +857,7 @@ export class PlayerService implements vscode.Disposable {
     try {
       const cachedAudio = await this.findCachedAudio(song);
       if (cachedAudio) {
-        const useNativeCached = await this.shouldUseNative();
+        const useNativeCached = (await this.shouldUseNative()) && cachedAudio.toLowerCase().endsWith(".flac");
         this.currentResolved = null;
         this.actualQuality = `${QUALITY_LABELS[this.getConfig().quality] ?? this.getConfig().quality}（缓存）`;
         if (useNativeCached) {
@@ -888,7 +888,7 @@ export class PlayerService implements vscode.Disposable {
       if (resolved.sampleRate) this.duration = this.duration || song.duration / 1000;
 
       const resolvedAt = Date.now();
-      const useNative = await this.shouldUseNative();
+      const useNative = (await this.shouldUseNative()) && resolved.type === "flac";
       if (token !== this.playToken) return;
       if (useNative) {
         try {
@@ -1188,7 +1188,7 @@ export class PlayerService implements vscode.Disposable {
 
       if (this.nativeSession !== session) return;
 
-      if (Array.isArray(p?.bands)) this.post({ type: "spectrum", bands: p.bands.slice(0, 32) });
+      if (Array.isArray(p?.bands)) this.post({ type: "spectrum", bands: p.bands.slice(0, 48) });
 
     });
 
@@ -1222,7 +1222,6 @@ export class PlayerService implements vscode.Disposable {
     const stat = await fs.stat(finalPath).catch(() => null);
     if (this.growing && this.growing.partPath === partPath) return partPath;
     if (stat?.isFile() && stat.size > 1024) return finalPath;
-    if (resolved.type !== "flac") return this.ensureAudioFile(song, resolved, token);
     const partStat = await fs.stat(partPath).catch(() => null);
     const priorDone = await fs.readFile(donePath, "utf8").catch(() => "");
     if (partStat?.isFile() && partStat.size > 1024 && priorDone.trim() === "done") {
@@ -1401,7 +1400,7 @@ export class PlayerService implements vscode.Disposable {
 
         if (this.nativeSession !== session) return;
 
-        if (Array.isArray(p?.bands)) this.post({ type: "spectrum", bands: p.bands.slice(0, 32) });
+        if (Array.isArray(p?.bands)) this.post({ type: "spectrum", bands: p.bands.slice(0, 48) });
 
       });
 

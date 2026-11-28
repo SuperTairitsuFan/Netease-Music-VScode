@@ -1,6 +1,6 @@
 import "./webview.css";
 import type { Account, AlbumDetail, ArtistDetail, Comment, FavoritePickerEntry, PlaylistRef, SongPage, Track, UserPage } from "../api/types";
-import type { ImmersiveConfig, SortKey } from "../config";
+import type { ImmersiveConfig, SortKey, SpectrumConfig } from "../config";
 import type { PlaybackSource } from "../protocol";
 import { parseLrc } from "../api/normalize";
 import type {
@@ -10,7 +10,9 @@ import type {
   LocalTrackView,
   PageView,
   PlayerState,
+  PluginAssetView,
   SearchView,
+  SpectrumSocketView,
   SubscribersView,
   WebviewCommand,
   WebviewMessage,
@@ -31,21 +33,91 @@ const editorAudio = new AudioEngine(
   (msg) => vscode.postMessage(msg),
   (bands) => {
     spectrumBands = bands;
-    drawSpectrum();
   },
 );
 const send = (cmd: WebviewCommand, payload?: unknown): void => vscode.postMessage({ type: "cmd", cmd, payload });
+
+const loadedPluginAssets = new Map<string, { style?: HTMLLinkElement; script?: HTMLScriptElement }>();
+function loadPluginAssets(assets?: PluginAssetView[]): void {
+  const next = new Map((assets ?? []).filter((asset) => asset?.id).map((asset) => [asset.id, asset]));
+  for (const [id, entry] of loadedPluginAssets) {
+    if (next.has(id)) continue;
+    window.dispatchEvent(new CustomEvent("netease-plugin-unload", { detail: { id } }));
+    entry.style?.remove();
+    entry.script?.remove();
+    loadedPluginAssets.delete(id);
+  }
+  for (const asset of assets ?? []) {
+    if (!asset || loadedPluginAssets.has(asset.id)) continue;
+    const entry: { style?: HTMLLinkElement; script?: HTMLScriptElement } = {};
+    if (asset.style) {
+      const link = document.createElement("link");
+      link.rel = "stylesheet";
+      link.href = asset.style;
+      document.head.appendChild(link);
+      entry.style = link;
+    }
+    if (asset.script) {
+      const script = document.createElement("script");
+      script.src = asset.script;
+      script.async = true;
+      document.body.appendChild(script);
+      entry.script = script;
+    }
+    loadedPluginAssets.set(asset.id, entry);
+  }
+}
+
+(window as unknown as { __neteasePluginApi?: unknown }).__neteasePluginApi = {
+  getPlayer: () => player,
+  getSpectrum: () => spectrumBands,
+  getSpectrumConfig: () => spectrumConfig,
+  getSpectrumPluginEnabled: () => spectrumPluginEnabled,
+  getPluginSettings: (id?: string) => (id ? pluginSettings[id] : pluginSettings),
+  send,
+  version: "1.4.25",
+};
 
 const app = document.getElementById("app")!;
 const logo = app.dataset.logo ?? "";
 
 let player: PlayerState | null = null;
 let spectrumBands: number[] = [];
+let pluginSettings: Record<string, Record<string, string | number | boolean>> = {};
+let spectrumSocket: WebSocket | undefined;
+let spectrumSocketUrl = "";
+let spectrumSocketTimer = 0;
+
+function connectSpectrumSocket(info?: SpectrumSocketView): void {
+  if (!info?.url) return;
+  if (spectrumSocket && spectrumSocketUrl === info.url && spectrumSocket.readyState <= WebSocket.OPEN) return;
+  if (spectrumSocketTimer) window.clearTimeout(spectrumSocketTimer);
+  spectrumSocketTimer = 0;
+  spectrumSocket?.close();
+  spectrumSocketUrl = info.url;
+  const socket = new WebSocket(info.url);
+  socket.binaryType = "arraybuffer";
+  spectrumSocket = socket;
+  socket.addEventListener("message", (event) => {
+    if (!(event.data instanceof ArrayBuffer)) return;
+    const bands = Array.from(new Float32Array(event.data));
+    if (!bands.length) return;
+    spectrumBands = bands;
+  });
+  socket.addEventListener("close", () => {
+    if (spectrumSocket !== socket) return;
+    spectrumSocket = undefined;
+    if (!spectrumSocketUrl) return;
+    const url = spectrumSocketUrl;
+    spectrumSocketTimer = window.setTimeout(() => connectSpectrumSocket({ url }), 1200);
+  });
+  socket.addEventListener("error", () => socket.close());
+}
+
 let lastPageKind = "";
 let pendingCoverFade: string | null = null;
 let ambientActive = 0;
 let ambientUrl = "";
-let spectrumPeaks: number[] = [];
 let pendingPlayerState: PlayerState | null = null;
 let playerStateFrame = 0;
 let mainInit: InitState | null = null;
@@ -55,6 +127,8 @@ let queueSources: Array<PlaybackSource | null> = [];
 let page: PageView = { kind: "recommend", title: "推荐", loading: true };
 let sortPriority: SortKey[] = ["artist", "album", "title", "duration", "liked"];
 let immersiveConfig: ImmersiveConfig = { autoHideSidebar: true, spectrum: true, lyricSettings: true, font: "Microsoft YaHei UI", color: "#ffffff", opacity: 0.92, glow: true };
+let spectrumConfig: SpectrumConfig = { enabled: false, scale: "log", delayMs: 0, height: 360, lineWidth: 1.6, sensitivity: 1, stripes: true };
+let spectrumPluginEnabled = true;
 const lyricOffsets = new Map<number, number>();
 let comments: CommentsView | null = null;
 let subscribers: SubscribersView | null = null;
@@ -216,67 +290,6 @@ function applyPlayerState(next: PlayerState): void {
     if (player.liked && player.track) likedIds.add(player.track.id);
     else if (player.track) likedIds.delete(player.track.id);
     updateRowLikes();
-  }
-}
-
-function drawSpectrum(): void {
-  const canvas = qs<HTMLCanvasElement>("#immersive-spectrum");
-  if (!canvas) return;
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
-  const width = canvas.clientWidth;
-  const height = canvas.clientHeight;
-  if (!width || !height) return;
-  if (canvas.width !== Math.floor(width * dpr) || canvas.height !== Math.floor(height * dpr)) {
-    canvas.width = Math.floor(width * dpr);
-    canvas.height = Math.floor(height * dpr);
-  }
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, width, height);
-  const total = Math.max(24, Math.min(48, spectrumBands.length || 32));
-  const lowBars = Math.ceil(total / 3);
-  const values = Array.from({ length: total }, (_, i) => spectrumBands[Math.min(spectrumBands.length - 1, i)] ?? 0);
-  const mean = values.reduce((sum, value) => sum + value, 0) / values.length;
-  const variance = values.reduce((sum, value) => sum + (value - mean) ** 2, 0) / values.length;
-  const deviation = Math.max(0.012, Math.sqrt(variance));
-  if (spectrumPeaks.length !== total) spectrumPeaks = new Array(total).fill(0);
-  const targets = values.map((value) => {
-    const z = (value - mean) / deviation;
-    return Math.max(0, Math.min(0.9, 0.5 + z * 0.2));
-  });
-  const segments = [
-    { start: 0, count: lowBars, x: 0, width: width / 3 },
-    { start: lowBars, count: Math.max(1, total - lowBars), x: width / 3, width: (width * 2) / 3 },
-  ];
-  const gradient = ctx.createLinearGradient(0, height, 0, 0);
-  gradient.addColorStop(0, "rgba(255,255,255,.55)");
-  gradient.addColorStop(.55, "rgba(255,255,255,.88)");
-  gradient.addColorStop(1, "rgba(255,255,255,1)");
-  ctx.strokeStyle = gradient;
-  ctx.lineWidth = 1;
-  ctx.lineCap = "round";
-  for (const segment of segments) {
-    const stride = segment.width / segment.count;
-    for (let i = 0; i < segment.count; i += 1) {
-      const band = Math.min(total - 1, segment.start + i);
-      const target = targets[band];
-      spectrumPeaks[band] = Math.max(target, (spectrumPeaks[band] ?? 0) - 0.025);
-      const peak = spectrumPeaks[band];
-      const barHeight = Math.max(2, target * height);
-      const peakHeight = Math.max(2, peak * height);
-      const x = segment.x + i * stride + stride / 2;
-      ctx.beginPath();
-      ctx.moveTo(x, height);
-      ctx.lineTo(x, height - barHeight);
-      ctx.stroke();
-      ctx.globalAlpha = 0.7;
-      ctx.beginPath();
-      ctx.moveTo(x - 1.5, height - peakHeight);
-      ctx.lineTo(x + 1.5, height - peakHeight);
-      ctx.stroke();
-      ctx.globalAlpha = 1;
-    }
   }
 }
 
@@ -796,7 +809,6 @@ function render(): void {
   updateMainAmbient();
   if (page.kind === "song") updateSongLyricHighlight();
   updateImmersiveProgress();
-  if (immersiveLyrics && page.kind === "song") requestAnimationFrame(drawSpectrum);
   updateSongStageProgress();
   bindSongTabs();
   bindImmersiveProgress();
@@ -1042,17 +1054,16 @@ function renderImmersive(): string {
         .join("")
     : `<div class="lyric-line muted">暂无歌词</div>`;
   const coverUrl = cover(track.album?.picUrl, 1200);
-  const offsetLabel = `${songLyricOffset > 0 ? "+" : ""}${(songLyricOffset / 1000).toFixed(2)}s`;
+  const artistText = track.artists.map((artist) => artist.name).join(" / ");
   return `<div class="immersive-lyrics" style="--im-font:${esc(immersiveConfig.font)};--im-color:${esc(immersiveConfig.color)};--im-opacity:${immersiveConfig.opacity};--im-glow:${immersiveConfig.glow ? "1" : "0"}">
     <div class="immersive-bg" style="background-image:url('${esc(coverUrl)}')"></div>
     <div class="immersive-scrim"></div>
     <div class="immersive-top">
       <button class="icon-btn immersive-back" data-act="exitImmersive" title="返回歌曲详细">${icon("back", 20)}</button>
-      <div class="immersive-meta"><div class="immersive-title">${esc(track.name)}</div><div class="immersive-artist">${esc(track.artists.map((artist) => artist.name).join(" / "))}</div></div>
+      <div class="immersive-meta"><div class="immersive-title">${esc(track.name)}</div><div class="immersive-artist">${esc(artistText)}</div></div>
       <div class="immersive-spacer"></div>
     </div>
     <div class="immersive-center"><div class="lyric-box immersive-lyric-box" id="immersive-lyrics">${lyricHtml}</div></div>
-    ${immersiveConfig.spectrum ? '<canvas class="immersive-spectrum" id="immersive-spectrum"></canvas>' : ""}
     <div class="immersive-progress" id="immersive-progress" title="点击或拖动跳转"><div class="immersive-progress-time" id="immersive-progress-time"></div><div class="immersive-progress-fill" id="immersive-progress-fill"></div></div>
   </div>`;
 }
@@ -2788,6 +2799,11 @@ function applyInit(state: InitState): void {
   page = state.page;
   sortPriority = state.sortPriority ?? sortPriority;
   immersiveConfig = state.immersive ?? immersiveConfig;
+  spectrumConfig = state.spectrum ?? spectrumConfig;
+  pluginSettings = state.pluginSettings ?? {};
+  spectrumPluginEnabled = state.spectrumPluginEnabled !== false;
+  if (state.spectrumSocket) connectSpectrumSocket(state.spectrumSocket);
+  loadPluginAssets(state.pluginAssets);
   lyricOffsets.clear();
   for (const [id, offset] of Object.entries(state.lyricOffsets ?? {})) lyricOffsets.set(Number(id), Number(offset));
   songLyricOffset = lyricOffsets.get(player?.track?.id ?? 0) ?? 0;
@@ -2928,6 +2944,24 @@ window.addEventListener("message", (event: MessageEvent<HostMessage>) => {
       immersiveConfig = msg.config;
       if (immersiveLyrics) render();
       break;
+    case "pluginAssets":
+      loadPluginAssets(msg.assets);
+      break;
+    case "pluginSettings":
+      pluginSettings = msg.settings ?? {};
+      window.dispatchEvent(new CustomEvent("netease-plugin-settings", { detail: { settings: pluginSettings } }));
+      break;
+    case "spectrumPlugin":
+      spectrumPluginEnabled = msg.enabled;
+      window.dispatchEvent(new CustomEvent("netease-plugin-state"));
+      break;
+    case "spectrumSocket":
+      connectSpectrumSocket(msg.socket);
+      break;
+    case "spectrumConfig":
+      spectrumConfig = msg.config;
+      window.dispatchEvent(new CustomEvent("netease-spectrum-config"));
+      break;
     case "lyricOffset":
       lyricOffsets.set(msg.trackId, msg.offset);
       if (player?.track?.id === msg.trackId) {
@@ -3039,7 +3073,6 @@ window.addEventListener("message", (event: MessageEvent<HostMessage>) => {
       break;
     case "spectrum": {
       spectrumBands = msg.bands;
-      drawSpectrum();
       break;
     }
     case "friendMessages": {
@@ -3140,6 +3173,7 @@ document.addEventListener("input", (event) => {
 document.addEventListener("change", (event) => {
   const target = event.target as HTMLInputElement | null;
   if (target?.id === "now-seek" && !draggingSeek) send("seek", { value: Number(target.value) });
+
   if (target?.id === "bp-seek" && !draggingSeek) {
     if (bpSeekTimer) clearTimeout(bpSeekTimer);
     send("seek", { value: Number(target.value) });

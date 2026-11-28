@@ -2,7 +2,7 @@
   "name": "netease-music-vscode",
   "displayName": "网易云音乐 for VS Code（非官方）",
   "description": "非官方第三方网易云音乐客户端：EAPI 直连、PC 风侧边栏、歌单/歌手/搜索/评论、原生 WASAPI/ASIO/ALSA、SMTC 与沉浸歌词。",
-  "version": "1.3.2",
+  "version": "1.4.19",
   "publisher": "AICis",
   "license": "MIT",
   "engines": {
@@ -965,6 +965,59 @@
           "type": "boolean",
           "default": false,
           "description": "内部标记：用户是否手动设置过账号详细入口。"
+        },
+        "neteaseMusic.spectrum.enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "在沉浸歌词页显示频谱舞台（默认关闭）"
+        },
+        "neteaseMusic.spectrum.delayMs": {
+          "type": "number",
+          "default": 0,
+          "minimum": -5000,
+          "maximum": 5000,
+          "description": "频谱延迟，单位毫秒"
+        },
+        "neteaseMusic.spectrum.height": {
+          "type": "number",
+          "default": 360,
+          "minimum": 120,
+          "maximum": 520,
+          "description": "频谱舞台高度，单位像素"
+        },
+        "neteaseMusic.spectrum.lineWidth": {
+          "type": "number",
+          "default": 1.6,
+          "minimum": 0.5,
+          "maximum": 4,
+          "description": "频谱面积图上方白线粗细"
+        },
+        "neteaseMusic.spectrum.sensitivity": {
+          "type": "number",
+          "default": 1,
+          "minimum": 0.1,
+          "maximum": 8,
+          "description": "频谱灵敏度"
+        },
+        "neteaseMusic.spectrum.stripes": {
+          "type": "boolean",
+          "default": true,
+          "description": "频谱舞台背景斜条纹"
+        },
+        "neteaseMusic.spectrum.scale": {
+          "type": "string",
+          "enum": [
+            "linear",
+            "log",
+            "mel"
+          ],
+          "enumDescriptions": [
+            "线性等距",
+            "对数频率",
+            "梅尔刻度"
+          ],
+          "default": "log",
+          "description": "频谱 X 轴刻度与显示方式"
         }
       }
     },

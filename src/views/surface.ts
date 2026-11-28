@@ -22,10 +22,13 @@ const TITLE_BY_SURFACE: Record<WebviewSurface, string> = {
 };
 
 export function buildHtml(ctx: vscode.ExtensionContext, webview: vscode.Webview, surface: WebviewSurface): string {
-  const script = webview.asWebviewUri(
-    vscode.Uri.joinPath(ctx.extensionUri, ...SCRIPT_BY_SURFACE[surface].split("/")),
-  );
-  const style = webview.asWebviewUri(vscode.Uri.joinPath(ctx.extensionUri, "dist", "webview.css"));
+  const version = String(ctx.extension.packageJSON.version ?? "0");
+  const script = webview
+    .asWebviewUri(vscode.Uri.joinPath(ctx.extensionUri, ...SCRIPT_BY_SURFACE[surface].split("/")))
+    .with({ query: `v=${encodeURIComponent(version)}` });
+  const style = webview
+    .asWebviewUri(vscode.Uri.joinPath(ctx.extensionUri, "dist", "webview.css"))
+    .with({ query: `v=${encodeURIComponent(version)}` });
   const logo = webview.asWebviewUri(vscode.Uri.joinPath(ctx.extensionUri, "media", "icon.png"));
   const n = nonce();
   const csp = [
@@ -33,8 +36,8 @@ export function buildHtml(ctx: vscode.ExtensionContext, webview: vscode.Webview,
     `img-src ${webview.cspSource} https: data:`,
     `media-src ${webview.cspSource} https: blob:`,
     `style-src ${webview.cspSource} 'unsafe-inline'`,
-    `script-src 'nonce-${n}'`,
-    `connect-src ${webview.cspSource} https:`,
+    `script-src 'nonce-${n}' ${webview.cspSource}`,
+    `connect-src ${webview.cspSource} https: ws://127.0.0.1:* ws://localhost:*`,
     `font-src ${webview.cspSource}`,
   ].join("; ");
   return `<!DOCTYPE html>

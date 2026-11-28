@@ -1,0 +1,165 @@
+.spectrum-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-left: auto;
+}
+.spectrum-toggle {
+  border: 1px solid rgba(255,255,255,.26);
+  background: rgba(0,0,0,.28);
+  color: rgba(255,255,255,.76);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 11px;
+  cursor: pointer;
+}
+.spectrum-toggle.active {
+  color: #fff;
+  border-color: rgba(255,45,149,.78);
+  background: rgba(255,45,149,.22);
+}
+.spectrum-delay {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: rgba(255,255,255,.62);
+  font-size: 11px;
+}
+.spectrum-delay input {
+  width: 58px;
+  border: 1px solid rgba(255,255,255,.22);
+  border-radius: 5px;
+  background: rgba(0,0,0,.3);
+  color: #fff;
+  padding: 2px 5px;
+  font-size: 11px;
+}
+.spectrum-stage {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: var(--spectrum-height, 300px);
+  pointer-events: none;
+  z-index: 3;
+  background: linear-gradient(to top, rgba(0,0,0,.32), transparent 78%);
+}
+.spectrum-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.spectrum-freqs {
+  position: absolute;
+  left: 4%;
+  right: 4%;
+  bottom: 4px;
+  display: block;
+  height: 10px;
+  color: rgba(255,255,255,.42);
+  font-size: 9px;
+  line-height: 10px;
+}
+.spectrum-freqs span {
+  position: absolute;
+  top: 0;
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+.spectrum-freqs span:first-child {
+  transform: translateX(0);
+}
+.spectrum-freqs span:last-child {
+  transform: translateX(-100%);
+}
+.immersive-lyrics.spectrum-on .immersive-center {
+  height: calc(100% - 86px - var(--spectrum-height, 300px));
+}
+
+/* 样式 2：沉浸页左右分栏，左边当前歌曲封面，右边频谱，下方曲名/作者 */
+.spectrum-showcase {
+  position: absolute;
+  left: 6%;
+  right: 6%;
+  bottom: 24px;
+  max-width: 1280px;
+  margin: 0 auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 3vw;
+  z-index: 3;
+  pointer-events: none;
+}
+.spectrum-cover {
+  flex: 0 0 auto;
+  width: min(30vw, max(var(--spectrum-height, 300px), 34vh), 46vh);
+  aspect-ratio: 1 / 1;
+  border-radius: 4px;
+  background: rgba(255,255,255,.06) center / cover no-repeat;
+  box-shadow: 0 18px 48px rgba(0,0,0,.45);
+}
+.spectrum-cover.is-empty {
+  background-image: linear-gradient(150deg, rgba(255,255,255,.2), rgba(255,255,255,.05));
+}
+.spectrum-panel {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.immersive-lyrics.spectrum-layout2 .spectrum-stage {
+  position: relative;
+  left: auto;
+  right: auto;
+  bottom: auto;
+  width: 100%;
+  height: min(max(var(--spectrum-height, 300px), 34vh), 46vh);
+  background: none;
+}
+.immersive-lyrics.spectrum-layout2 .spectrum-freqs {
+  top: 100%;
+  bottom: auto;
+  left: 0;
+  right: 0;
+  margin-top: 7px;
+  color: rgba(255,255,255,.5);
+  font-size: 9px;
+  line-height: 10px;
+}
+.spectrum-caption {
+  margin-top: 24px;
+  min-width: 0;
+  text-align: center;
+  text-shadow: 0 2px 16px rgba(0,0,0,.55);
+}
+.spectrum-song {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #fff;
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.spectrum-artist {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-top: 3px;
+  color: rgba(255,255,255,.64);
+  font-size: 12px;
+}
+.immersive-lyrics.spectrum-layout2 .immersive-meta {
+  display: none;
+}
+.immersive-lyrics.spectrum-layout2 .immersive-center {
+  height: max(96px, calc(100% - min(max(var(--spectrum-height, 300px), 34vh), 46vh) - 187px));
+  align-items: flex-start;
+}
+.immersive-lyrics.spectrum-layout2 .immersive-lyric-box {
+  padding: 28px 40px 10px;
+}
+.immersive-lyrics.spectrum-layout2 .immersive-progress {
+  background: rgba(255,255,255,.18);
+}
+.immersive-lyrics.spectrum-layout2 .immersive-progress-fill {
+  background: rgba(255,255,255,.85);
+}

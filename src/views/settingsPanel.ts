@@ -1,19 +1,19 @@
-import * as vscode from "vscode";
-import type { HostMessage, WebviewMessage } from "../protocol";
-import { buildHtml } from "./surface";
+import type * as vscode from "vscode";
+import type { HostMessage } from "../protocol";
+import type { MainPanelProvider } from "./mainPanel";
 
 export interface SettingsPanelDeps {
   handleCommand: (cmd: string, payload?: unknown, surface?: "settings") => Promise<void> | void;
+  /** Settings is rendered inside the existing main webview, not a new editor tab. */
+  mainPanel: MainPanelProvider;
 }
 
-/** PC-client-style settings page with native-looking tabs. */
-export class SettingsPanelProvider implements vscode.Disposable {
-  private panel?: vscode.WebviewPanel;
-  private ready = false;
+/** PC-client-style settings page, hosted by the main webview surface. */
+export class SettingsPanelProvider {
   private tab = "account";
 
   constructor(
-    private readonly ctx: vscode.ExtensionContext,
+    _ctx: vscode.ExtensionContext,
     private readonly deps: SettingsPanelDeps,
   ) {}
 
@@ -23,61 +23,29 @@ export class SettingsPanelProvider implements vscode.Disposable {
 
   async open(tab?: string): Promise<void> {
     if (tab) this.tab = tab;
-    if (this.panel) {
-      this.panel.reveal(undefined, false);
-      if (this.ready) {
-        await this.deps.handleCommand("ready", undefined, "settings");
-      }
-      return;
+    this.deps.mainPanel.showSettings();
+    if (this.deps.mainPanel.surfaceKind === "settings" && this.deps.mainPanel.isReady) {
+      this.deps.mainPanel.post({ type: "switchTab", tab: this.tab });
+      await this.deps.handleCommand("ready", undefined, "settings");
     }
-    this.panel = vscode.window.createWebviewPanel(
-      "neteaseMusic.settings",
-      "网易云音乐 · 设置",
-      { viewColumn: vscode.ViewColumn.Active, preserveFocus: false },
-      {
-        enableScripts: true,
-        retainContextWhenHidden: true,
-        localResourceRoots: [this.ctx.extensionUri, this.ctx.globalStorageUri],
-      },
-    );
-    this.ready = false;
-    this.panel.webview.html = buildHtml(this.ctx, this.panel.webview, "settings");
-    this.panel.iconPath = vscode.Uri.joinPath(this.ctx.extensionUri, "media", "icon.png");
-    this.panel.onDidDispose(() => {
-      this.panel = undefined;
-      this.ready = false;
-    });
-    this.panel.webview.onDidReceiveMessage((msg: WebviewMessage) => void this.onMessage(msg));
   }
 
   setTab(tab: string): void {
     this.tab = tab;
-    if (this.ready) this.post({ type: "switchTab", tab });
-  }
-
-  private async onMessage(msg: WebviewMessage): Promise<void> {
-    if (msg.type === "ready") {
-      this.ready = true;
-      await this.deps.handleCommand("ready", undefined, "settings");
-      return;
-    }
-    if (msg.type === "cmd") {
-      await this.deps.handleCommand(msg.cmd, msg.payload, "settings");
+    if (this.deps.mainPanel.surfaceKind === "settings") {
+      this.deps.mainPanel.post({ type: "switchTab", tab });
     }
   }
 
   post(msg: HostMessage): void {
-    if (!this.panel || !this.ready) return;
-    void this.panel.webview.postMessage(msg);
+    if (this.deps.mainPanel.surfaceKind === "settings") this.deps.mainPanel.post(msg);
   }
 
   postRaw(msg: unknown): void {
-    if (!this.panel || !this.ready) return;
-    void this.panel.webview.postMessage(msg);
+    if (this.deps.mainPanel.surfaceKind === "settings") this.deps.mainPanel.postRaw(msg);
   }
 
   dispose(): void {
-    this.panel?.dispose();
-    this.panel = undefined;
+    /* owned by the main webview */
   }
 }

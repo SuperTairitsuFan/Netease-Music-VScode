@@ -239,7 +239,7 @@ static void start_control_thread(void) {
 }
 
 
-#define SPECTRUM_N 1024
+#define SPECTRUM_N 512
 #define SPECTRUM_BANDS 48
 
 typedef struct { float smooth[SPECTRUM_BANDS]; } SpectrumState;
@@ -436,7 +436,7 @@ int naoe_play_file(const char *path, const char *backend_name, int start_ms, int
     else drflac_seek_to_pcm_frame(flac, frame);
   }
 
-  const int chunk_frames = 4096;
+  const int chunk_frames = 512;
   int32_t *pcm = (int32_t *)malloc((size_t)chunk_frames * (size_t)source_channels * sizeof(int32_t));
   int16_t *pcm16 = cfg.bits == 16 ? (int16_t *)malloc((size_t)chunk_frames * (size_t)output_channels * sizeof(int16_t)) : NULL;
   int32_t *downmix = hrtf && source_channels > 2 ? (int32_t *)malloc((size_t)chunk_frames * 2u * sizeof(int32_t)) : NULL;

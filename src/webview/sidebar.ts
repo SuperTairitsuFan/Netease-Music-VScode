@@ -204,6 +204,9 @@ function onClick(event: Event): void {
     case "openPlaylist":
       send("openPlaylist", { id: Number(el.dataset.id) });
       break;
+    case "openAlbum":
+      send("openAlbum", { id: Number(el.dataset.id) });
+      break;
     case "createPlaylist":
       send("createPlaylist");
       break;
@@ -221,9 +224,6 @@ function onClick(event: Event): void {
       break;
     case "openRecent":
       send("openRecent");
-      break;
-    case "openCollections":
-      send("openCollections");
       break;
     case "openDownloads":
       send("openDownloads");
@@ -440,7 +440,7 @@ function render(): void {
     </div>`;
   };
   const navActive = (key: string): string => (state?.active === key ? " active" : "");
-  const visible = new Set(state.visible ?? ["account", "recommend", "featured", "podcast", "roam", "following", "friends", "all", "liked", "recent", "collections", "downloads", "local", "cloud", "created", "subscribed"]);
+  const visible = new Set(state.visible ?? ["account", "recommend", "featured", "podcast", "roam", "following", "friends", "all", "liked", "recent", "downloads", "local", "cloud", "created", "subscribed", "albums"]);
   if (!state.accountSet) visible.add("account");
   const mine = (key: string, html: string): string => visible.has(key) ? html : "";
   const nav = NAV_ITEMS.filter((item) => visible.has(item.key)).map(
@@ -460,9 +460,6 @@ function render(): void {
     <button class="nav-item${navActive("recent")}" data-act="openRecent">
       <span class="ico">${icon("clock", 15)}</span><span class="label">最近播放</span>
       <span class="count">${state.counts.recent || ""}</span>
-    </button>`)}${mine("collections", `
-    <button class="nav-item${navActive("collections")}" data-act="openCollections">
-      <span class="ico">${icon("star", 15)}</span><span class="label">我的收藏</span>
     </button>`)}${mine("downloads", `
     <button class="nav-item${navActive("downloads")}" data-act="openDownloads">
       <span class="ico">${icon("download", 15)}</span><span class="label">下载管理</span>
@@ -508,15 +505,27 @@ function render(): void {
   const subscribed = state.subscribed.length
     ? state.subscribed.map((playlist) => playlistItem(playlist)).join("")
     : `<div class="pl-empty">${account ? "还没有收藏歌单" : "登录后显示收藏的歌单"}</div>`;
+  const albums = state.albums ?? [];
+  const albumItems = albums.length
+    ? albums.map((album) => `<div class="pl-item${state?.active === `album:${album.id}` ? " active" : ""}" data-act="openAlbum" data-id="${album.id}" title="${esc(album.name)}">
+        ${lazyCover(cover(album.picUrl, 60))}
+        <span class="meta">
+          <span class="name">${esc(album.name)}</span>
+          <span class="sub">收藏专辑</span>
+        </span>
+      </div>`).join("")
+    : `<div class="pl-empty">${account ? "还没有收藏专辑" : "登录后显示收藏的专辑"}</div>`;
   const navGroup = nav ? group("nav", "导航", nav) : "";
   const myGroup = myMusic ? group("my", "我的音乐", myMusic) : "";
   const createdGroup = visible.has("created") ? group("created", "创建的歌单", created, `<span style="margin-left:auto;display:flex;align-items:center;gap:4px"><span class="count">${state.created.length}</span><button class="icon-btn" data-act="createPlaylist" title="新建歌单">${icon("plus", 12)}</button></span>`) : "";
   const subscribedGroup = visible.has("subscribed") ? group("subscribed", "收藏的歌单", subscribed, state.subscribed.length ? `<span class="count" style="margin-left:auto">${state.subscribed.length}</span>` : "") : "";
+  const albumsGroup = visible.has("albums") ? group("albums", "收藏的专辑", albumItems, `<span class="count" style="margin-left:auto">${albums.length}</span>`) : "";
   scroll.innerHTML = `${accountRow}
     ${navGroup}
     ${myGroup}
     ${createdGroup}
-    ${subscribedGroup}`;
+    ${subscribedGroup}
+    ${albumsGroup}`;
   hydrateCovers(scroll);
   updateLoginButton();
 }

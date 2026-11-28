@@ -7,7 +7,7 @@ export type OutputMode = "auto" | "webaudio" | "native";
 export type PlayMode = "order" | "repeat" | "repeatOne" | "shuffle";
 export type SortKey = "artist" | "album" | "title" | "duration" | "liked";
 export const DEFAULT_SORT_PRIORITY: SortKey[] = ["artist", "album", "title", "duration", "liked"];
-export const SIDEBAR_ITEMS = ["account", "recommend", "featured", "podcast", "roam", "following", "friends", "all", "liked", "recent", "collections", "downloads", "local", "cloud", "created", "subscribed"] as const;
+export const SIDEBAR_ITEMS = ["account", "recommend", "featured", "podcast", "roam", "following", "friends", "all", "liked", "recent", "downloads", "local", "cloud", "created", "subscribed", "albums"] as const;
 export type SidebarItemKey = typeof SIDEBAR_ITEMS[number];
 export const DEFAULT_SIDEBAR_ITEMS: SidebarItemKey[] = [...SIDEBAR_ITEMS];
 export type HeadsetAction = "toggle" | "next" | "previous" | "volumeUp" | "volumeDown" | "none";
@@ -28,6 +28,18 @@ export interface ImmersiveConfig {
   color: string;
   opacity: number;
   glow: boolean;
+}
+
+export type SpectrumScale = "linear" | "log" | "mel";
+
+export interface SpectrumConfig {
+  enabled: boolean;
+  scale: SpectrumScale;
+  delayMs: number;
+  height: number;
+  lineWidth: number;
+  sensitivity: number;
+  stripes: boolean;
 }
 
 export interface MusicConfig {
@@ -66,6 +78,7 @@ export interface MusicConfig {
   sidebar: { visible: SidebarItemKey[]; accountSet: boolean };
   headset: { gestures: HeadsetGesture[] };
   immersive: ImmersiveConfig;
+  spectrum: SpectrumConfig;
   components: { dir: string; nativeEnginePath: string; verifyHash: boolean; downloadUrl: string; autoDownload: boolean };
 }
 
@@ -276,12 +289,26 @@ export function getConfig(): MusicConfig {
       opacity: Math.max(0.2, Math.min(1, c.get<number>("immersive.opacity") ?? 0.92)),
       glow: c.get<boolean>("immersive.glow") ?? true,
     },
+    spectrum: {
+      enabled: c.get<boolean>("spectrum.enabled") ?? false,
+      scale: (() => {
+        const raw = String(c.get<string>("spectrum.scale") ?? "log");
+        return raw === "linear" || raw === "mel" ? raw : "log";
+      })(),
+      delayMs: Math.max(-5000, Math.min(5000, c.get<number>("spectrum.delayMs") ?? 0)),
+      height: Math.max(120, Math.min(520, c.get<number>("spectrum.height") ?? 360)),
+      lineWidth: Math.max(0.5, Math.min(4, c.get<number>("spectrum.lineWidth") ?? 1.6)),
+      sensitivity: Math.max(0.1, Math.min(8, c.get<number>("spectrum.sensitivity") ?? 1)),
+      stripes: c.get<boolean>("spectrum.stripes") ?? true,
+    },
     sidebar: {
       accountSet: c.get<boolean>("sidebar.accountSet") ?? false,
       visible: (() => {
         const raw = c.get<string[]>("sidebar.visible");
         if (!raw) return [...DEFAULT_SIDEBAR_ITEMS];
         const valid = raw.filter((key): key is SidebarItemKey => SIDEBAR_ITEMS.includes(key as SidebarItemKey));
+        // 旧版“我的收藏”与收藏歌单重复，升级后换成“收藏的专辑”。
+        if (raw.includes("collections") && !valid.includes("albums")) valid.push("albums");
         if (!(c.get<boolean>("sidebar.accountSet") ?? false) && !valid.includes("account")) valid.unshift("account");
         return valid;
       })(),

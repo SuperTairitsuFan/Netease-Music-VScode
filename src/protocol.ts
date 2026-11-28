@@ -1,6 +1,7 @@
 import type {
   Account,
   AlbumDetail,
+  AlbumRef,
   ArtistDetail,
   ArtistRef,
   Comment,
@@ -102,6 +103,13 @@ export interface SettingsView {
   immersiveAutoHide: boolean;
   immersiveSpectrum: boolean;
   immersiveLyricSettings: boolean;
+  spectrumEnabled: boolean;
+  spectrumScale: import("./config").SpectrumScale;
+  spectrumDelayMs: number;
+  spectrumHeight: number;
+  spectrumLineWidth: number;
+  spectrumSensitivity: number;
+  spectrumStripes: boolean;
   immersiveFont: string;
   immersiveColor: string;
   immersiveOpacity: number;
@@ -349,6 +357,7 @@ export interface SidebarState {
   liked: PlaylistRef | null;
   created: PlaylistRef[];
   subscribed: PlaylistRef[];
+  albums?: AlbumRef[];
   counts: {
     liked: number;
     recent: number;
@@ -364,8 +373,50 @@ export interface SidebarState {
   accountSet?: boolean;
 }
 
+export interface PluginAssetView {
+  id: string;
+  script?: string;
+  style?: string;
+}
+
+export interface PluginSettingOption {
+  value: string;
+  label: string;
+}
+
+export interface PluginSettingDefinition {
+  key: string;
+  label: string;
+  type: "boolean" | "number" | "select" | "text";
+  default?: string | number | boolean;
+  min?: number;
+  max?: number;
+  step?: number;
+  options?: PluginSettingOption[];
+}
+
+export interface PluginSettingView extends PluginSettingDefinition {
+  value: string | number | boolean;
+}
+
+export interface PluginView {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  features: string[];
+  builtin: boolean;
+  installed: boolean;
+  enabled: boolean;
+  settings: PluginSettingView[];
+}
+
 export interface SettingsState {
   account: Account | null;
+  plugins: PluginView[];
+  pluginAssets?: PluginAssetView[];
+  pluginsDir: string;
+  spectrumPluginEnabled: boolean;
   settings: SettingsView;
   qualityOptions: QualityOption[];
   components: ComponentView[];
@@ -383,6 +434,10 @@ export interface SettingsState {
   vip: "none" | "vip" | "svip";
 }
 
+export interface SpectrumSocketView {
+  url: string;
+}
+
 export interface InitState {
   player: PlayerState;
   account: Account | null;
@@ -393,6 +448,11 @@ export interface InitState {
   panels: Record<string, boolean>;
   sortPriority: SortKey[];
   immersive: import("./config").ImmersiveConfig;
+  spectrum: import("./config").SpectrumConfig;
+  spectrumPluginEnabled: boolean;
+  pluginAssets?: PluginAssetView[];
+  pluginSettings?: Record<string, Record<string, string | number | boolean>>;
+  spectrumSocket?: SpectrumSocketView;
   lyricOffsets: Record<string, number>;
   components: ComponentView[];
   native: NativeStatusView;
@@ -439,6 +499,12 @@ export type HostMessage =
   | { type: "sidebarVisible"; keys: string[] }
   | { type: "headsetGestures"; gestures: import("./config").HeadsetGesture[] }
   | { type: "immersiveConfig"; config: import("./config").ImmersiveConfig }
+  | { type: "spectrumConfig"; config: import("./config").SpectrumConfig }
+  | { type: "spectrumSocket"; socket: SpectrumSocketView }
+  | { type: "plugins"; items: PluginView[] }
+  | { type: "pluginAssets"; assets: PluginAssetView[] }
+  | { type: "pluginSettings"; settings: Record<string, Record<string, string | number | boolean>> }
+  | { type: "spectrumPlugin"; enabled: boolean }
   | { type: "lyricOffset"; trackId: number; offset: number }
   | { type: "outputState"; output: OutputView; actualQuality: string }
   | { type: "comments"; view: CommentsView }
@@ -491,6 +557,16 @@ export type WebviewCommand =
   | "followSongDetail"
   | "openSongComments"
   | "immersive"
+  | "toggleSpectrum"
+  | "installPlugin"
+  | "setPluginEnabled"
+  | "removePlugin"
+  | "choosePlugin"
+  | "choosePluginFolder"
+  | "createPluginTemplate"
+  | "setPluginSetting"
+  | "openPluginDocs"
+  | "openPluginDir"
   | "postComment"
   | "loadCommentReplies"
   | "likeComment"
@@ -611,6 +687,9 @@ export type WebviewMessage =
   | { type: "pcmInt"; seq: number; data: string; frames: number; bits: number }
   | { type: "pcmDone"; songId: number; totalFrames: number }
   | { type: "decodeError"; message: string }
-  | { type: "nativeFallbackLocal"; reason: string };
+  | { type: "nativeFallbackLocal"; reason: string }
+  | { type: "spectrumLocal"; bands: number[] }
+  | { type: "spectrumLocalActive"; active: boolean }
+  | { type: "spectrumLocalError"; message: string };
 
 export type { MusicConfig, PlayMode, Quality, QualityOption, SearchResult, Toplist, DjRadio };

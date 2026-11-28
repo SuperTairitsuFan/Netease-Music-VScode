@@ -36,5 +36,8 @@ export async function writeSidebarCache(dir: string, state: SidebarState): Promi
   add("liked", state.liked);
   for (const playlist of state.created) add("created", playlist);
   for (const playlist of state.subscribed) add("subscribed", playlist);
+  for (const album of state.albums ?? []) {
+    rows.push(["album", album.id, csv(album.name), 0, 0].join(","));
+  }
   await fs.writeFile(path.join(dir, "netease-sidebar.csv"), `\uFEFF${rows.join("\r\n")}\r\n`, "utf8");
 }

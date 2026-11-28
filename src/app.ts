@@ -4,6 +4,8 @@ import { createHash } from "node:crypto";
 import * as path from "node:path";
 import { spawn } from "node:child_process";
 import * as vscode from "vscode";
+import { SpectrumServer, type SpectrumSocketInfo } from "./spectrumServer";
+import { PluginManager } from "./plugins";
 function safeDirStats(dir: string, exts?: RegExp): { bytes: number; files: number } {
   let bytes = 0;
   let files = 0;
@@ -36,6 +38,7 @@ import type {
   Account,
   Comment,
   AlbumDetail,
+  AlbumRef,
   ArtistDetail,
   ArtistRef,
   DjRadio,
@@ -142,6 +145,7 @@ export class App implements vscode.Disposable {
   private readonly statusItems: vscode.StatusBarItem[];
 
   private userPlaylists: UserPlaylist[] = [];
+  private favoriteAlbums: AlbumRef[] = [];
   private smtc?: SmtcService;
   private lyricsOverlay?: LyricsOverlayService;
   private systemFonts: string[] = ["Microsoft YaHei UI", "Microsoft YaHei", "SimHei", "SimSun"];
@@ -180,6 +184,11 @@ export class App implements vscode.Disposable {
   private favoriteSyncing = false;
   private favoriteSyncTimer?: NodeJS.Timeout;
   private readonly coverCache = new Map<number, string>();
+  private readonly spectrumServer = new SpectrumServer();
+  private readonly plugins: PluginManager;
+  private spectrumSocket?: SpectrumSocketInfo;
+  private localSpectrumActive = false;
+  private resourceStatsCache?: { at: number; value: any };
   private sidebarCacheState?: SidebarState;
   private sidebarCacheTimer?: NodeJS.Timeout;
   private lyricOffsets: Record<string, number> = {};
@@ -216,6 +225,7 @@ export class App implements vscode.Disposable {
 
   constructor(private readonly ctx: vscode.ExtensionContext) {
     this.session = new SessionManager(ctx, getConfig);
+    this.plugins = new PluginManager(ctx, () => path.join(getConfig().cache.dir || defaultCacheDir(ctx), "plugins"));
     this.components = new ComponentStore(ctx, getConfig);
     this.player = new PlayerService(ctx, this.session, this.components, getConfig);
     this.downloads = new DownloadManager(ctx, this.session, getConfig);
@@ -232,19 +242,69 @@ export class App implements vscode.Disposable {
     };
     this.sidebar = new SidebarViewProvider(ctx, {
       ...hostDeps,
-      onAudio: (msg: WebviewMessage) => void this.player.onMessage(msg),
+      onAudio: (msg: WebviewMessage) => this.handleAudio(msg),
       onVisibility: () => undefined,
     });
     this.mainPanel = new MainPanelProvider(ctx, {
       ...hostDeps,
-      onAudio: (msg: WebviewMessage) => void this.player.onMessage(msg),
+      pluginRoot: () => this.plugins.installDir,
+      onAudio: (msg: WebviewMessage) => this.handleAudio(msg),
       onVisibility: () => undefined,
     });
-    this.settingsPanel = new SettingsPanelProvider(ctx, hostDeps);
+    this.settingsPanel = new SettingsPanelProvider(ctx, { ...hostDeps, mainPanel: this.mainPanel });
 
+    void this.startSpectrumServer();
     this.configureStatusBar();
     void this.applyShortcuts();
     void this.startSmtc();
+  }
+
+  private async pluginAssetViews(): Promise<Array<{ id: string; script?: string; style?: string }>> {
+    const assets = await this.plugins.runtimeAssets();
+    return assets
+      .map((asset) => ({
+        id: asset.id,
+        script: asset.webview ? this.mainPanel.asWebviewUri(path.join(asset.dir, asset.webview)) : undefined,
+        style: asset.style ? this.mainPanel.asWebviewUri(path.join(asset.dir, asset.style)) : undefined,
+      }))
+      .filter((asset) => asset.script || asset.style);
+  }
+
+  private async pushPlugins(): Promise<void> {
+    const items = await this.plugins.list();
+    const enabled = await this.plugins.isFeatureEnabled("spectrum");
+    this.broadcast({ type: "plugins", items });
+    this.broadcast({ type: "pluginSettings", settings: this.plugins.settingsMap() });
+    this.broadcast({ type: "pluginAssets", assets: await this.pluginAssetViews() });
+    this.broadcast({ type: "spectrumPlugin", enabled });
+    this.pushSettings();
+  }
+
+  private handleAudio(msg: WebviewMessage): void {
+    if (msg.type === "spectrumLocal") {
+      if (this.spectrumServer.hasClients()) this.spectrumServer.push(msg.bands);
+      else if (this.mainPanel.isReady) this.mainPanel.post({ type: "spectrum", bands: msg.bands });
+      return;
+    }
+    if (msg.type === "spectrumLocalActive") {
+      this.localSpectrumActive = msg.active;
+      log.info("local spectrum", { active: msg.active });
+      return;
+    }
+    if (msg.type === "spectrumLocalError") {
+      log.warn("local spectrum error", msg.message);
+      return;
+    }
+    void this.player.onMessage(msg);
+  }
+
+  private async startSpectrumServer(): Promise<void> {
+    try {
+      this.spectrumSocket = await this.spectrumServer.start();
+      this.broadcast({ type: "spectrumSocket", socket: this.spectrumSocket });
+    } catch (err) {
+      log.warn("spectrum websocket failed", String(err));
+    }
   }
 
   private async loadSystemFonts(): Promise<void> {
@@ -573,7 +633,12 @@ export class App implements vscode.Disposable {
       return;
     }
     if (msg.type === "spectrum") {
-      if (this.mainPanel.isReady) this.mainPanel.post(msg);
+      if (this.localSpectrumActive) return;
+      if (this.spectrumServer.hasClients()) {
+        this.spectrumServer.push(msg.bands);
+      } else if (this.mainPanel.isReady) {
+        this.mainPanel.post(msg);
+      }
       return;
     }
     if (msg.type === "playerError" || msg.type === "toast") {
@@ -644,6 +709,7 @@ export class App implements vscode.Disposable {
   }
 
   private async initState(): Promise<InitState> {
+    await this.plugins.initialize();
     const cfg = getConfig();
     return {
       player: this.player.state(),
@@ -658,6 +724,11 @@ export class App implements vscode.Disposable {
       },
       sortPriority: cfg.list.sortPriority,
       immersive: cfg.immersive,
+      spectrum: cfg.spectrum,
+      spectrumPluginEnabled: await this.plugins.isFeatureEnabled("spectrum"),
+      pluginAssets: await this.pluginAssetViews(),
+      pluginSettings: this.plugins.settingsMap(),
+      spectrumSocket: this.spectrumSocket,
       lyricOffsets: this.lyricOffsets,
       components: (await this.components.list()).map((record) => this.components.toView(record)),
       native: await this.nativeStatus(),
@@ -672,6 +743,7 @@ export class App implements vscode.Disposable {
   }
 
   private async settingsState(): Promise<SettingsState> {
+    await this.plugins.initialize();
     if (!this.probing && this.player.state().output.kind !== "native" && Date.now() - this.outputProbeAt > 5000) {
       this.outputProbeAt = Date.now();
       this.probing = true;
@@ -679,6 +751,9 @@ export class App implements vscode.Disposable {
     }
     return {
       account: this.session.accountInfo,
+      plugins: await this.plugins.list(),
+      pluginsDir: this.plugins.publicDir,
+      spectrumPluginEnabled: await this.plugins.isFeatureEnabled("spectrum"),
       settings: this.settingsView(),
       qualityOptions: QUALITY_OPTIONS,
       components: (await this.components.list()).map((record) => this.components.toView(record)),
@@ -697,7 +772,10 @@ export class App implements vscode.Disposable {
     };
   }
 
-  private resourceStats() {
+  private resourceStats(): any {
+    if (this.resourceStatsCache && Date.now() - this.resourceStatsCache.at < 15000) {
+      return this.resourceStatsCache.value;
+    }
     const cfg = getConfig();
     const extension = safeDirStats(this.ctx.extensionPath);
     const cache = safeDirStats(audioCacheDir(this.ctx, cfg.cache.dir), /\.(flac|mp3|part)$/i);
@@ -707,7 +785,7 @@ export class App implements vscode.Disposable {
     const local = safeDirStats(cfg.localMusic.dir || this.downloads.dir, /\.(flac|mp3|m4a|wav|ogg|ape)$/i);
     const cpu = process.cpuUsage();
     const hostCpu = (cpu.user + cpu.system) / 1e6 / Math.max(1, process.uptime()) * 100;
-    return {
+    const value = {
       extensionPath: this.ctx.extensionPath,
       extensionBytes: extension.bytes,
       cacheBytes: cache.bytes,
@@ -721,6 +799,8 @@ export class App implements vscode.Disposable {
       hostRss: process.memoryUsage().rss,
       hostCpu: Math.min(100, Math.round(hostCpu * 10) / 10),
     };
+    this.resourceStatsCache = { at: Date.now(), value };
+    return value;
   }
 
   private settingsView(): SettingsView {
@@ -739,6 +819,13 @@ export class App implements vscode.Disposable {
       immersiveAutoHide: cfg.immersive.autoHideSidebar,
       immersiveSpectrum: cfg.immersive.spectrum,
       immersiveLyricSettings: cfg.immersive.lyricSettings,
+      spectrumEnabled: cfg.spectrum.enabled,
+      spectrumScale: cfg.spectrum.scale,
+      spectrumDelayMs: cfg.spectrum.delayMs,
+      spectrumHeight: cfg.spectrum.height,
+      spectrumLineWidth: cfg.spectrum.lineWidth,
+      spectrumSensitivity: cfg.spectrum.sensitivity,
+      spectrumStripes: cfg.spectrum.stripes,
       immersiveFont: cfg.immersive.font,
       immersiveColor: cfg.immersive.color,
       immersiveOpacity: cfg.immersive.opacity,
@@ -853,7 +940,7 @@ export class App implements vscode.Disposable {
   }
 
   private sidebarState(): SidebarState {
-    if (!this.userPlaylists.length && this.sidebarCacheState) {
+    if (!this.userPlaylists.length && !this.favoriteAlbums.length && this.sidebarCacheState) {
       return {
         ...this.sidebarCacheState,
         active: this.activeNav,
@@ -887,6 +974,7 @@ export class App implements vscode.Disposable {
       liked,
       created,
       subscribed,
+      albums: this.favoriteAlbums,
       counts: {
         liked: liked?.trackCount ?? 0,
         recent: this.player.getRecent().length,
@@ -956,7 +1044,8 @@ export class App implements vscode.Disposable {
         this.openMain();
         break;
       case "back":
-        await this.goBack();
+        if (surface === "settings") this.mainPanel.showMain();
+        else await this.goBack();
         break;
       case "openSettings":
         await this.openSettings(String(payload.tab ?? this.settingsTab));
@@ -1482,6 +1571,130 @@ export class App implements vscode.Disposable {
       case "setShortcut":
         await this.setShortcut(String(payload.id ?? ""), String(payload.value ?? ""));
         break;
+      case "installPlugin": {
+        const id = String(payload.id ?? "");
+        if (!id) return;
+        try {
+          await this.plugins.install(id);
+          await this.pushPlugins();
+          this.toast("插件已下载并启用", "success");
+        } catch (err) {
+          this.toast(`插件安装失败：${(err as Error).message}`, "error");
+        }
+        break;
+      }
+      case "setPluginEnabled": {
+        const id = String(payload.id ?? "");
+        if (!id) return;
+        try {
+          await this.plugins.setEnabled(id, Boolean(payload.enabled));
+          await this.pushPlugins();
+        } catch (err) {
+          this.toast(`插件状态更新失败：${(err as Error).message}`, "error");
+        }
+        break;
+      }
+      case "removePlugin": {
+        const id = String(payload.id ?? "");
+        if (!id) return;
+        try {
+          await this.plugins.remove(id);
+          await this.pushPlugins();
+          this.toast("插件已卸载", "success");
+        } catch (err) {
+          this.toast(`插件卸载失败：${(err as Error).message}`, "error");
+        }
+        break;
+      }
+      case "createPluginTemplate": {
+        const name = await vscode.window.showInputBox({
+          title: "创建插件模板",
+          prompt: "输入插件名称",
+          placeHolder: "例如：我的界面主题",
+          validateInput: (value) => (value.trim() ? undefined : "名称不能为空"),
+        });
+        if (!name?.trim()) return;
+        try {
+          const plugin = await this.plugins.createFromTemplate(name);
+          await this.pushPlugins();
+          this.toast(`已创建插件：${plugin.name}`, "success");
+        } catch (err) {
+          this.toast(`创建插件失败：${(err as Error).message}`, "error");
+        }
+        break;
+      }
+      case "setPluginSetting": {
+        const id = String(payload.id ?? "");
+        const key = String(payload.key ?? "");
+        if (!id || !key) return;
+        try {
+          await this.plugins.setSetting(id, key, payload.value);
+          await this.pushPlugins();
+        } catch (err) {
+          this.toast(`插件设置失败：${(err as Error).message}`, "error");
+        }
+        break;
+      }
+      case "openPluginDocs": {
+        await this.plugins.ensurePublic();
+        const docs = path.join(this.plugins.publicDir, "插件开发.md");
+        try {
+          const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(docs));
+          await vscode.window.showTextDocument(doc, { preview: false });
+        } catch (err) {
+          this.toast(`打开插件文档失败：${(err as Error).message}`, "error");
+        }
+        break;
+      }
+      case "openPluginDir": {
+        await this.plugins.ensurePublic();
+        const id = String(payload.id ?? "");
+        const dir = id ? path.join(this.plugins.installDir, id) : this.plugins.publicDir;
+        try {
+          await fs.mkdir(dir, { recursive: true });
+          await vscode.commands.executeCommand("revealFileInOS", vscode.Uri.file(dir));
+        } catch {
+          await vscode.env.openExternal(vscode.Uri.file(dir)).then(undefined, () => undefined);
+        }
+        break;
+      }
+      case "choosePlugin": {
+        const picked = await vscode.window.showOpenDialog({
+          canSelectFiles: true,
+          canSelectFolders: false,
+          canSelectMany: false,
+          filters: { "插件包": ["zip"] },
+          openLabel: "安装插件 zip",
+          title: "选择插件 .zip 文件",
+        });
+        if (!picked?.[0]) return;
+        try {
+          const plugin = await this.plugins.installFromPath(picked[0].fsPath);
+          await this.pushPlugins();
+          this.toast(`已安装插件：${plugin.name}`, "success");
+        } catch (err) {
+          this.toast(`插件安装失败：${(err as Error).message}`, "error");
+        }
+        break;
+      }
+      case "choosePluginFolder": {
+        const picked = await vscode.window.showOpenDialog({
+          canSelectFiles: false,
+          canSelectFolders: true,
+          canSelectMany: false,
+          openLabel: "安装插件文件夹",
+          title: "选择包含 plugin.json 的插件文件夹",
+        });
+        if (!picked?.[0]) return;
+        try {
+          const plugin = await this.plugins.installFromPath(picked[0].fsPath);
+          await this.pushPlugins();
+          this.toast(`已安装插件：${plugin.name}`, "success");
+        } catch (err) {
+          this.toast(`插件安装失败：${(err as Error).message}`, "error");
+        }
+        break;
+      }
       case "setConfig": {
         const key = String(payload.key ?? "");
         if (!key) return;
@@ -1538,6 +1751,9 @@ export class App implements vscode.Disposable {
         }
         if (key.startsWith("immersive.")) {
           this.broadcast({ type: "immersiveConfig", config: getConfig().immersive });
+        }
+        if (key.startsWith("spectrum.")) {
+          this.broadcast({ type: "spectrumConfig", config: getConfig().spectrum });
         }
         if (key.startsWith("output.")) await this.player.refreshOutput();
         if ((key === "output.hrtf" || key === "output.bitPerfect" || key === "output.exclusive" || key === "output.backend" || key === "output.device") && this.player.isPlaying) {
@@ -2052,12 +2268,15 @@ export class App implements vscode.Disposable {
   private allMusicPage(tracks: Track[]): void {
     const targets = this.allMusicTargets();
     const liked = targets.find((playlist) => playlist.specialType === 5);
-    const cover = liked?.coverImgUrl || targets.find((playlist) => playlist.coverImgUrl)?.coverImgUrl || "";
+    const cover = liked?.coverImgUrl
+      || targets.find((playlist) => playlist.coverImgUrl)?.coverImgUrl
+      || this.favoriteAlbums[0]?.picUrl
+      || "";
     const virtualPlaylist: PlaylistRef = {
       id: 0,
       name: "全部音乐",
       coverImgUrl: cover,
-      description: "我喜欢的音乐 + 创建的歌单",
+      description: "我喜欢的音乐 + 创建的歌单 + 收藏的专辑",
       trackCount: tracks.length,
     };
     this.activePlaylist = { playlist: virtualPlaylist, tracks };
@@ -2067,10 +2286,33 @@ export class App implements vscode.Disposable {
     this.setPage({ kind: "playlist", title: "全部音乐", playlist: this.activePlaylist, activeTab: "songs" });
   }
 
+  private async loadFavoriteAlbums(): Promise<AlbumRef[]> {
+    const first = await this.session.client.albumSublist(100, 0);
+    const albums = [...first.albums];
+    const seen = new Set(albums.map((album) => album.id));
+    let offset = albums.length;
+    while (offset < first.count && first.albums.length) {
+      const page = await this.session.client.albumSublist(100, offset).catch(() => ({ albums: [], count: first.count }));
+      if (!page.albums.length) break;
+      for (const album of page.albums) {
+        if (seen.has(album.id)) continue;
+        seen.add(album.id);
+        albums.push(album);
+      }
+      offset += page.albums.length;
+    }
+    return albums;
+  }
+
   private async refreshAllMusic(targets: UserPlaylist[]): Promise<void> {
-    const details = await Promise.all(targets.map((playlist) =>
-      this.session.client.playlistDetail(playlist.id).catch(() => null),
-    ));
+    const [details, albumDetails] = await Promise.all([
+      Promise.all(targets.map((playlist) =>
+        this.session.client.playlistDetail(playlist.id).catch(() => null),
+      )),
+      Promise.all(this.favoriteAlbums.map((album) =>
+        this.session.client.albumDetail(album.id).catch(() => null),
+      )),
+    ]);
     const tracks: Track[] = [];
     const seen = new Set<number>();
     for (const detail of details) {
@@ -2083,6 +2325,14 @@ export class App implements vscode.Disposable {
         tracks.push(track);
       }
     }
+    for (const album of albumDetails) {
+      if (!album) continue;
+      for (const track of album.tracks) {
+        if (seen.has(track.id)) continue;
+        seen.add(track.id);
+        tracks.push(track);
+      }
+    }
     await writeFavoriteCache(this.favoriteCacheDir, this.favoriteCache).catch(() => undefined);
     if (this.currentPage.kind === "playlist" && this.currentPage.playlist?.playlist.id === 0) {
       this.allMusicPage(tracks);
@@ -2090,12 +2340,13 @@ export class App implements vscode.Disposable {
   }
 
   private async openAllMusic(): Promise<void> {
-    const targets = this.allMusicTargets();
-    if (!targets.length) {
+    let targets = this.allMusicTargets();
+    if (!targets.length && !this.favoriteAlbums.length) {
       await this.refreshUserPlaylists().catch(() => undefined);
+      targets = this.allMusicTargets();
     }
-    const finalTargets = this.allMusicTargets();
-    if (!finalTargets.length) {
+    const finalTargets = targets;
+    if (!finalTargets.length && !this.favoriteAlbums.length) {
       await this.openLogin();
       return;
     }
@@ -2480,7 +2731,7 @@ export class App implements vscode.Disposable {
   }
 
   private async openAlbum(id: number): Promise<void> {
-    this.activeNav = "album";
+    this.activeNav = `album:${id}`;
     this.pushSidebar();
     this.setPage({ kind: "album", title: "正在加载…", loading: true });
     this.mainPanel.createOrShow();
@@ -3237,12 +3488,15 @@ export class App implements vscode.Disposable {
     const beforeSignature = this.playlistSignature();
     if (!this.session.loggedIn || !this.session.accountInfo?.userId) {
       this.userPlaylists = [];
+      this.favoriteAlbums = [];
       this.playlistsLoaded = true;
       this.pushSidebar();
       return;
     }
     try {
+      const albumsTask = this.loadFavoriteAlbums().catch(() => this.favoriteAlbums);
       this.userPlaylists = await this.session.client.userPlaylists(this.session.accountInfo.userId);
+      this.favoriteAlbums = await albumsTask;
       this.playlistsLoaded = true;
       const liked = this.userPlaylists.find((playlist) => playlist.specialType === 5);
       if (liked && !this.likedHydrated) {
@@ -3266,7 +3520,7 @@ export class App implements vscode.Disposable {
       this.pushSidebar();
     }
     void this.syncFavoriteCache(this.favoriteTrackId).catch(() => undefined);
-    if (this.userPlaylists.length && this.currentPage.kind === "playlist" && this.currentPage.playlist?.playlist.id === 0) {
+    if ((this.userPlaylists.length || this.favoriteAlbums.length) && this.currentPage.kind === "playlist" && this.currentPage.playlist?.playlist.id === 0) {
       void this.openAllMusic();
     }
   }
@@ -3798,7 +4052,10 @@ private async pickPlaybackRate(): Promise<void> {
       );
     };
     register("neteaseMusic.focus", () => this.openMain());
-    register("neteaseMusic.back", () => this.goBack());
+    register("neteaseMusic.back", () => {
+      if (this.mainPanel.surfaceKind === "settings") this.mainPanel.showMain();
+      else void this.goBack();
+    });
     register("neteaseMusic.openPlayer", () => this.openMain());
     register("neteaseMusic.openMain", () => this.openMain());
     register("neteaseMusic.openNowPlaying", () => this.openNow());
@@ -3873,6 +4130,7 @@ private async pickPlaybackRate(): Promise<void> {
       this.stopQr();
       await this.session.logout();
       this.userPlaylists = [];
+      this.favoriteAlbums = [];
       this.likedHydrated = false;
       this.pushSidebar();
       this.broadcast({ type: "account", account: null });
@@ -4310,6 +4568,7 @@ private async pickPlaybackRate(): Promise<void> {
     if (this.sleepTimer) clearTimeout(this.sleepTimer);
     for (const item of this.statusItems) item.dispose();
     for (const disposable of this.disposables) disposable.dispose();
+    this.spectrumServer.dispose();
     this.downloads.dispose();
     this.player.dispose();
     this.components.dispose();
