@@ -7,6 +7,7 @@ import type {
   CommentsView,
   HostMessage,
   InitState,
+  ListenTogetherView,
   LocalTrackView,
   PageView,
   PlayerState,
@@ -17,7 +18,7 @@ import type {
   WebviewCommand,
   WebviewMessage,
 } from "../protocol";
-import { cover, esc, fmtCount, fmtDate, fmtDateTime, fmtTime, QUALITY_TEXT, qs, qsa } from "./dom";
+import { cover, esc, fmtCount, fmtDate, fmtDateTime, fmtTime, originalCover, QUALITY_TEXT, qs, qsa } from "./dom";
 import { icon } from "./icons";
 import { AudioEngine } from "./audio";
 import { renderFriendMessages } from "./friendsView";
@@ -37,23 +38,37 @@ const editorAudio = new AudioEngine(
 );
 const send = (cmd: WebviewCommand, payload?: unknown): void => vscode.postMessage({ type: "cmd", cmd, payload });
 
-const loadedPluginAssets = new Map<string, { style?: HTMLLinkElement; script?: HTMLScriptElement }>();
+const loadedPluginAssets = new Map<string, { style?: HTMLLinkElement; script?: HTMLScriptElement; styleUrl?: string; scriptUrl?: string; version?: string }>();
+
+function unloadPluginAsset(id: string, entry: { style?: HTMLLinkElement; script?: HTMLScriptElement }): void {
+  window.dispatchEvent(new CustomEvent("netease-plugin-unload", { detail: { id } }));
+  entry.style?.remove();
+  entry.script?.remove();
+  loadedPluginAssets.delete(id);
+}
+
 function loadPluginAssets(assets?: PluginAssetView[]): void {
   const next = new Map((assets ?? []).filter((asset) => asset?.id).map((asset) => [asset.id, asset]));
-  for (const [id, entry] of loadedPluginAssets) {
-    if (next.has(id)) continue;
-    window.dispatchEvent(new CustomEvent("netease-plugin-unload", { detail: { id } }));
-    entry.style?.remove();
-    entry.script?.remove();
-    loadedPluginAssets.delete(id);
+  for (const [id, entry] of [...loadedPluginAssets]) {
+    const asset = next.get(id);
+    if (!asset || (entry.scriptUrl && entry.scriptUrl !== asset.script) || (entry.styleUrl && entry.styleUrl !== asset.style)) {
+      unloadPluginAsset(id, entry);
+    }
   }
   for (const asset of assets ?? []) {
-    if (!asset || loadedPluginAssets.has(asset.id)) continue;
-    const entry: { style?: HTMLLinkElement; script?: HTMLScriptElement } = {};
+    if (!asset) continue;
+    if (loadedPluginAssets.has(asset.id)) continue;
+    const entry: { style?: HTMLLinkElement; script?: HTMLScriptElement; styleUrl?: string; scriptUrl?: string; version?: string } = {
+      styleUrl: asset.style,
+      scriptUrl: asset.script,
+      version: asset.version,
+    };
     if (asset.style) {
       const link = document.createElement("link");
       link.rel = "stylesheet";
       link.href = asset.style;
+      link.onerror = () => send("pluginAssetStatus", { id: asset.id, status: "error", url: asset.style, message: "style link failed" });
+      link.onload = () => send("pluginAssetStatus", { id: asset.id, status: "loaded", url: asset.style });
       document.head.appendChild(link);
       entry.style = link;
     }
@@ -61,6 +76,10 @@ function loadPluginAssets(assets?: PluginAssetView[]): void {
       const script = document.createElement("script");
       script.src = asset.script;
       script.async = true;
+      const nonce = document.querySelector<HTMLScriptElement>("script[nonce]")?.nonce;
+      if (nonce) script.nonce = nonce;
+      script.onload = () => send("pluginAssetStatus", { id: asset.id, status: "loaded", url: asset.script });
+      script.onerror = () => send("pluginAssetStatus", { id: asset.id, status: "error", url: asset.script, message: "script load failed" });
       document.body.appendChild(script);
       entry.script = script;
     }
@@ -74,6 +93,7 @@ function loadPluginAssets(assets?: PluginAssetView[]): void {
   getSpectrumConfig: () => spectrumConfig,
   getSpectrumPluginEnabled: () => spectrumPluginEnabled,
   getPluginSettings: (id?: string) => (id ? pluginSettings[id] : pluginSettings),
+  getListen: () => listen,
   send,
   version: "1.4.25",
 };
@@ -84,6 +104,7 @@ const logo = app.dataset.logo ?? "";
 let player: PlayerState | null = null;
 let spectrumBands: number[] = [];
 let pluginSettings: Record<string, Record<string, string | number | boolean>> = {};
+let listen: ListenTogetherView | null = null;
 let spectrumSocket: WebSocket | undefined;
 let spectrumSocketUrl = "";
 let spectrumSocketTimer = 0;
@@ -191,7 +212,7 @@ let artistAllSortId = 0;
 let artistPreviewSort: Array<{ key: SortKey; dir: 1 | -1 }> = [];
 let artistPreviewLikeOrder: LikeOrder = "none";
 let artistPreviewSortId = 0;
-let coverPreview: { url: string; name: string; artist: string } | null = null;
+let coverPreview: { url: string; fullUrl: string; name: string; artist: string } | null = null;
 let pendingLocate = false;
 let genericSort: Record<string, { key: SortKey; dir: 1 | -1 }> = {};
 let genericLike: Record<string, LikeOrder> = {};
@@ -259,7 +280,7 @@ function applyPlayerState(next: PlayerState): void {
   const songChanged = (player?.track?.id ?? 0) !== lastTrackId;
   const likedChanged = Boolean(previous && previous.liked !== player?.liked);
   if (songChanged) {
-    const oldCover = previous?.track?.album?.picUrl ? cover(previous.track.album.picUrl, 1600) : "";
+    const oldCover = previous?.track?.album?.picUrl ? cover(previous.track.album.picUrl, 640) : "";
     if ((page.kind === "song" || page.kind === "friends") && oldCover) pendingCoverFade = oldCover;
     updateMainAmbient();
     lastTrackId = player?.track?.id ?? 0;
@@ -1053,7 +1074,7 @@ function renderImmersive(): string {
         })
         .join("")
     : `<div class="lyric-line muted">暂无歌词</div>`;
-  const coverUrl = cover(track.album?.picUrl, 1200);
+  const coverUrl = cover(track.album?.picUrl, 640);
   const artistText = track.artists.map((artist) => artist.name).join(" / ");
   return `<div class="immersive-lyrics" style="--im-font:${esc(immersiveConfig.font)};--im-color:${esc(immersiveConfig.color)};--im-opacity:${immersiveConfig.opacity};--im-glow:${immersiveConfig.glow ? "1" : "0"}">
     <div class="immersive-bg" style="background-image:url('${esc(coverUrl)}')"></div>
@@ -1114,7 +1135,7 @@ function renderSong(): string {
         .join("")
     : `<div class="lyric-line muted">暂无歌词</div>`;
   const left = `<div class="song-left">
-    <img loading="lazy" decoding="async" class="now-art song-art" src="${esc(cover(track.album?.picUrl, 520))}" alt="" data-act="zoomCover" data-src="${esc(cover(track.album?.picUrl, 800))}" data-name="${esc(track.name)}" data-artist="${esc(track.artists.map((artist) => artist.name).join(" / "))}" title="点击放大封面">
+    <img loading="lazy" decoding="async" class="now-art song-art" src="${esc(cover(track.album?.picUrl, 300))}" alt="" data-act="zoomCover" data-src="${esc(cover(track.album?.picUrl, 640))}" data-full="${esc(originalCover(track.album?.picUrl))}" data-name="${esc(track.name)}" data-artist="${esc(track.artists.map((artist) => artist.name).join(" / "))}" title="点击放大封面">
     <div class="song-info">
       <div class="now-title">${esc(track.name)}</div>
       <div class="song-artists">${artistButtons || esc(track.artists.map((artist) => artist.name).join(" / "))}</div>
@@ -1139,7 +1160,7 @@ function renderSong(): string {
     <div class="lyric-box song-lyrics" id="song-lyric" title="点击或滚轮切换歌词进度">${lyricHtml}</div>
     ${immersiveConfig.lyricSettings ? `<div class="lyric-offset-tool"><span class="lyric-offset-title">偏移</span><button class="icon-btn" data-act="tuneLyricOffset" data-delta="-100" title="提前 0.1 秒">−</button><span id="lyric-offset-value">${(songLyricOffset / 1000).toFixed(2)}s</span><button class="icon-btn" data-act="tuneLyricOffset" data-delta="100" title="延后 0.1 秒">+</button><button class="icon-btn" data-act="resetLyricOffset" title="恢复本曲偏移">↺</button></div>` : ""}
   </div>`;
-  const background = cover(track.album?.picUrl, 1600);
+  const background = cover(track.album?.picUrl, 640);
   songCommentsOpen = true;
   return renderStage(background, `<div class="song-stage-grid">
       <aside class="song-stage-panel song-stage-left">${left}</aside>
@@ -1188,7 +1209,7 @@ function renderSongComments(track: Track): string {
 function updateMainAmbient(): void {
   const layers = qsa<HTMLElement>(".main-ambient-bg");
   if (!layers.length) return;
-  const bg = player?.track?.album?.picUrl ? cover(player.track.album.picUrl, 900) : "";
+  const bg = player?.track?.album?.picUrl ? cover(player.track.album.picUrl, 320) : "";
   if (bg === ambientUrl) return;
   ambientUrl = bg;
   const next = layers[ambientActive ^ 1];
@@ -1254,7 +1275,7 @@ function attachCoverFade(oldCover: string): void {
 function updateFriendsBackground(): void {
   const el = qs<HTMLElement>(".friends-stage .song-stage-bg");
   if (!el || page.kind !== "friends") return;
-  const bg = player?.track?.album?.picUrl ? cover(player.track.album.picUrl, 900) : "";
+  const bg = player?.track?.album?.picUrl ? cover(player.track.album.picUrl, 320) : "";
   el.style.backgroundImage = bg ? `url('${bg}')` : "none";
 }
 
@@ -1275,7 +1296,7 @@ function renderFriends(): string {
   const activeId = view?.activeId;
   const active = friends.find((friend) => friend.userId === activeId);
   const messages = view?.messages ?? [];
-  const bg = player?.track?.album?.picUrl ? cover(player.track.album.picUrl, 900) : "";
+  const bg = player?.track?.album?.picUrl ? cover(player.track.album.picUrl, 320) : "";
   const list = friends.length
     ? friends.map((friend) => `<button class="friend-row ${friend.userId === activeId ? "active" : ""}" data-act="openFriendChat" data-uid="${friend.userId}">
         <span class="friend-avatar" data-act="openUser" data-uid="${friend.userId}"><img src="${esc(cover(friend.avatarUrl, 80))}" alt="" loading="lazy" decoding="async"></span>
@@ -2381,13 +2402,14 @@ function onClick(event: Event): void {
     case "zoomCover":
       coverPreview = {
         url: el.dataset.src ?? "",
+        fullUrl: el.dataset.full || el.dataset.src || "",
         name: el.dataset.name ?? "",
         artist: el.dataset.artist ?? "",
       };
       renderCoverPreview();
       break;
     case "downloadCover":
-      if (coverPreview) send("downloadCover", coverPreview);
+      if (coverPreview) send("downloadCover", { ...coverPreview, url: coverPreview.fullUrl });
       break;
     case "closeCover":
       coverPreview = null;
@@ -2950,6 +2972,10 @@ window.addEventListener("message", (event: MessageEvent<HostMessage>) => {
     case "pluginSettings":
       pluginSettings = msg.settings ?? {};
       window.dispatchEvent(new CustomEvent("netease-plugin-settings", { detail: { settings: pluginSettings } }));
+      break;
+    case "listen":
+      listen = msg.listen;
+      window.dispatchEvent(new CustomEvent("netease-listen", { detail: { listen } }));
       break;
     case "spectrumPlugin":
       spectrumPluginEnabled = msg.enabled;

@@ -1,0 +1,19 @@
+{
+  "id": "一起听歌",
+  "name": "一起听歌",
+  "version": "1.4.7",
+  "description": "状态栏进入独立一起听页面：支持双人房与多人房加入，5 栏毛玻璃界面，跟随播放并同步房间聊天。",
+  "features": [],
+  "settings": [
+    {
+      "key": "showStatusBar",
+      "label": "显示状态栏按钮",
+      "type": "boolean",
+      "default": true
+    }
+  ],
+  "author": "AICis",
+  "webview": "webview.js",
+  "style": "style.css",
+  "host": "host.js"
+}

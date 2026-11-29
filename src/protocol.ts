@@ -368,13 +368,13 @@ export interface SidebarState {
   active: string;
   collapsed: Record<string, boolean>;
   version: string;
-  listen: ListenTogetherView;
   visible: string[];
   accountSet?: boolean;
 }
 
 export interface PluginAssetView {
   id: string;
+  version?: string;
   script?: string;
   style?: string;
 }
@@ -504,6 +504,7 @@ export type HostMessage =
   | { type: "plugins"; items: PluginView[] }
   | { type: "pluginAssets"; assets: PluginAssetView[] }
   | { type: "pluginSettings"; settings: Record<string, Record<string, string | number | boolean>> }
+  | { type: "listen"; listen: ListenTogetherView }
   | { type: "spectrumPlugin"; enabled: boolean }
   | { type: "lyricOffset"; trackId: number; offset: number }
   | { type: "outputState"; output: OutputView; actualQuality: string }
@@ -567,6 +568,7 @@ export type WebviewCommand =
   | "setPluginSetting"
   | "openPluginDocs"
   | "openPluginDir"
+  | "pluginAssetStatus"
   | "postComment"
   | "loadCommentReplies"
   | "likeComment"

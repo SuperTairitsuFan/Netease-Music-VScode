@@ -69,6 +69,11 @@ export function cover(url: string | undefined, size = 180): string {
   return `${https}${https.includes("?") ? "&" : "?"}param=${size}y${size}`;
 }
 
+export function originalCover(url: string | undefined): string {
+  if (!url) return "";
+  return url.replace(/^http:/, "https:");
+}
+
 export function qs<T extends Element = HTMLElement>(selector: string, root: ParentNode = document): T | null {
   return root.querySelector<T>(selector);
 }

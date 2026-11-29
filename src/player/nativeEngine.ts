@@ -51,6 +51,12 @@ interface Pending {
 }
 
 export class NativeEngineSession extends EventEmitter {
+  private static readonly sessions = new Set<NativeEngineSession>();
+
+  static async stopAll(): Promise<void> {
+    await Promise.all([...NativeEngineSession.sessions].map((session) => session.dispose().catch(() => undefined)));
+  }
+
   /** Filled in by `start()` once the device has been opened. */
   configured?: EngineConfigured;
   private readonly pending = new Map<string, Pending[]>();
@@ -65,6 +71,7 @@ export class NativeEngineSession extends EventEmitter {
     readonly binary: string,
   ) {
     super();
+    NativeEngineSession.sessions.add(this);
     child.stdout.on("data", this.progressHandler);
     child.stderr.on("data", (data: Buffer) => {
       const line = data.toString("utf8").trim();
@@ -363,6 +370,7 @@ export class NativeEngineSession extends EventEmitter {
       ]);
     }
     this.removeAllListeners();
+    NativeEngineSession.sessions.delete(this);
   }
 }
 

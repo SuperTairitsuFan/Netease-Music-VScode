@@ -1659,3 +1659,155 @@
 
 - 非 FLAC 格式改走 WebAudio 远程流，恢复即点即播、暂停和拖动进度。
 - FLAC 继续使用原生流式缓存。
+
+
+## v1.4.20
+
+- 新增主 Webview 一起听状态 API 与广播，支持主题插件接管入口。
+- 移除核心侧边栏一起听按钮和弹窗，改由“一起听歌”主题插件提供。
+
+
+## v1.4.21
+
+- 增加主题插件宿主运行时（host.js）。
+- 一起听歌命令由主题插件 host.js 接管。
+- 核心不再处理 joinListen/leaveListen 命令。
+
+
+## v1.4.22
+
+- 删除主插件中的一起听业务状态与联动方法，改由主题插件 host.js 负责。
+- 主插件只保留通用 session/player/plugin host 桥接。
+
+
+## v1.4.23
+
+- 一起听歌插件改为状态栏入口，位于状态栏歌曲跑马灯左侧。
+- 插件设置新增状态栏按钮显示开关。
+- 卸载/禁用插件时释放状态栏项、命令、面板和监听。
+
+
+## v1.4.24
+
+- 插件卸载时同时清理状态栏项、命令和宿主监听，避免残留。
+
+
+## v1.4.25
+
+- 修复 seek 命令被清空导致进度条、歌词和自定义进度无法跳转的问题。
+
+
+## v1.4.26
+
+- 歌曲详情封面改为 300px，背景改为 640px，环境/好友背景改为 320px。
+- 点击封面预览使用 640px，只有“下载封面”请求原图。
+
+
+## v1.4.27
+
+- 切歌前强制停止旧 WebAudio 元素，修复原生/WebAudio 切换时两首歌同时播放。
+
+
+## v1.4.28
+
+- 统一走 WebAudio 流式播放，避免 FLAC growing 等待整首下载和原生/WebAudio 双音频。
+
+
+## v1.4.29
+
+- 恢复 FLAC 原生 HiFi 输出；FLAC 先完整缓冲再启动，避免 dr_flac 半文件阻塞。
+- 非 FLAC 继续 WebAudio 流式；切歌前停止旧音频。
+
+
+## v1.4.30
+
+- 恢复 1.4.4 时期原生引擎二进制（2.6MB，匹配 component.json 哈希），重新启用 FLAC growing 流式播放。
+- 修复新原生二进制导致的 FLAC 等整首、seek 和双音频问题。
+
+
+## v1.4.31
+
+- 同步恢复旧版 component.json，修复原生引擎 SHA-256 与清单不一致。
+
+
+## v1.4.32
+
+- stop/pause 同时广播到 main 和 sidebar 音频宿主，修复切换 audioOwner 时旧音频继续播放。
+
+
+## v1.4.33
+
+- 原生 seek 前停止两个 Webview 音频宿主，避免旧音频延迟恢复并从 0 播放。
+
+
+## v1.4.34
+
+- 原生引擎会话增加全局登记；启动新会话前销毁所有遗留原生进程，清理无法控制的幽灵音频。
+
+
+## v1.4.35
+
+- seek 前等待目标进度对应的压缩数据写入 growing 文件，避免 FLAC 解码器无法到达目标后从头播放。
+
+
+## v1.4.36
+
+- seek 先尝试原生 seek，成功则不等待下载；只有失败才等待目标数据，减少自定义进度加载时间。
+
+
+## v1.4.37
+
+- 解析 FLAC SEEKTABLE，按目标字节范围 HTTP Range 下载到稀疏 seek 文件，原生引擎直接从目标位置开始解码。
+
+
+## v1.4.38
+
+- 完善 FLAC 范围 seek：取消顺序下载、按 seekpoint 估算目标字节、下载足够目标区间后启动、临时文件生命周期清理。
+
+
+## v1.4.39
+
+- growing FLAC seek 优先走 SEEKTABLE + HTTP Range，避免等待原生 seek 超时。
+
+
+## v1.4.40
+
+- Range seek 增加 AbortController 和代际检查，避免连续 seek 时旧 Range 下载晚到并启动幽灵音频。
+
+
+## v1.4.41
+
+- FLAC .part 文件即使 growing 状态已清理，也会优先尝试 SEEKTABLE + Range seek，避免误走原生 seek 超时。
+
+
+## v1.4.42
+
+- 修复 seek 期间 nativeSession 被停止后仍访问 seek 的 TypeError。
+- Range seek 改为下载到下一个 seekpoint，确保目标帧数据完整。
+
+
+## v1.4.43
+
+- 完整 FLAC 文件也优先走 SEEKTABLE + Range seek，不再依赖会超时的原生 seek。
+
+
+## v1.4.44
+
+- seek 增加 120ms 去抖，避免拖动进度时旧 Range 请求不断取消新请求。
+
+
+## v1.4.45
+
+- 修复主题插件资源注入：脚本/样式增加版本 query、onload/onerror 日志、nonce。
+- 兼容 spectrum / spectrum-theme feature 键。
+- 插件 host.js 加载前清理 require.cache。
+
+
+## v1.4.46
+
+- 启动时迁移插件目录名与 plugin.json id/name 不一致的插件，修复中文插件 id 乱码导致资源路径找不到。
+
+
+## v1.4.47
+
+- 每次读取插件列表前都执行 id/目录迁移，确保运行期安装的乱码 ID 插件也能修正。

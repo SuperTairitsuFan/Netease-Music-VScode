@@ -1,7 +1,36 @@
 (() => {
-  const api = window.__neteasePluginApi;
-  if (!api) return;
+  function boot() {
+    const api = window.__neteasePluginApi;
+    if (!api) {
+      setTimeout(boot, 100);
+      return;
+    }
   const PLUGIN_ID = "\u9891\u8c31";
+  // 主插件 1.4.45 会把 UTF-8 的 plugin.json 按 GBK 解码，导致 ID 变成
+  // “棰戣氨”。这里同时接受正确 ID 和该乱码 ID，避免 pluginAssets 到达后
+  // 误判“插件已被移除”而把自己 unload。
+  const MOJIBAKE_PLUGIN_ID = "\u68f0\u6223\u6c28";
+  let activePluginId = PLUGIN_ID;
+  const matchesPluginId = (id) => id === PLUGIN_ID || id === MOJIBAKE_PLUGIN_ID;
+  const reportError = (message) => {
+    try {
+      api.send("pluginAssetStatus", {
+        id: activePluginId,
+        status: "error",
+        url: "plugin-runtime",
+        message: String(message || "unknown"),
+      });
+    } catch {
+      /* ignore */
+    }
+  };
+  try {
+    api.send("pluginAssetStatus", { id: activePluginId, status: "loaded", url: "plugin-runtime" });
+  } catch {
+    /* ignore */
+  }
+  window.addEventListener("error", (event) => reportError(event?.message || "window error"));
+  window.addEventListener("unhandledrejection", (event) => reportError(String(event?.reason || "unhandled rejection")));
   let root = null;
   let stage = null;
   let showcase = null;
@@ -21,6 +50,7 @@
   let peakLevels = [];
   let style2At = 0;
   let activeStyle = "";
+  let lastDrawAt = 0;
 
   // 频谱显示范围；主插件频谱数据实际覆盖 20Hz–20kHz。
   const FREQ_MIN = 20;
@@ -68,7 +98,11 @@
   }
 
   function spectrumConfig() {
-    const custom = api.getPluginSettings?.("\u9891\u8c31") || {};
+    const custom =
+      api.getPluginSettings?.(activePluginId) ||
+      api.getPluginSettings?.(PLUGIN_ID) ||
+      api.getPluginSettings?.(MOJIBAKE_PLUGIN_ID) ||
+      {};
     return {
       enabled: custom.enabled !== false,
       delayMs: clamp(custom.delayMs ?? 0, -5000, 5000),
@@ -137,7 +171,7 @@
     toggle.textContent = "\u9891\u8c31";
     toggle.classList.toggle("active", config.enabled);
     toggle.addEventListener("click", () => {
-      api.send("setPluginSetting", { id: "\u9891\u8c31", key: "enabled", value: !spectrumConfig().enabled });
+      api.send("setPluginSetting", { id: activePluginId, key: "enabled", value: !spectrumConfig().enabled });
     });
     const label = document.createElement("label");
     label.className = "spectrum-delay";
@@ -151,7 +185,7 @@
     input.value = String(clamp(config.delayMs, -5000, 5000));
     input.addEventListener("change", () => {
       input.value = String(clamp(input.value, -5000, 5000));
-      api.send("setPluginSetting", { id: "\u9891\u8c31", key: "delayMs", value: clamp(input.value, -5000, 5000) });
+      api.send("setPluginSetting", { id: activePluginId, key: "delayMs", value: clamp(input.value, -5000, 5000) });
     });
     const suffix = document.createElement("span");
     suffix.textContent = "ms";
@@ -163,9 +197,17 @@
   function coverUrl(track) {
     const raw = track?.album?.picUrl;
     if (!raw) return "";
-    const url = String(raw).replace(/^http:/i, "https:");
+    let url = String(raw).replace(/^http:/i, "https:");
+    if (url.startsWith("//")) url = `https:${url}`;
     if (!/^https?:\/\//i.test(url)) return url;
-    return `${url}${url.includes("?") ? "&" : "?"}param=600y600`;
+    // 样式 2 只需要低分辨率封面；不要拉原图。
+    try {
+      const parsed = new URL(url);
+      parsed.searchParams.set("param", "240y240");
+      return parsed.toString();
+    } catch {
+      return `${url}${url.includes("?") ? "&" : "?"}param=240y240`;
+    }
   }
 
   function buildCaption(track) {
@@ -224,7 +266,7 @@
   function resizeCanvas(config) {
     if (!canvas || !stage) return;
     const box = stage.getBoundingClientRect();
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.25);
     const width = Math.max(1, Math.floor(box.width * dpr));
     const height = Math.max(1, Math.floor(box.height * dpr));
     // 尺寸没变时不要重设 width/height，否则每帧都会清空画布造成闪烁。
@@ -346,22 +388,20 @@
       peakLevels[i] = Math.max(targets[i], peakLevels[i] - dt * 0.0018);
     }
 
-    traceCurve(ctx, smoothSeries(fillLevels, 8), w, baseY, fillAmp);
+    traceCurve(ctx, smoothSeries(fillLevels, 4), w, baseY, fillAmp);
     ctx.lineTo(w, baseY);
     ctx.lineTo(0, baseY);
     ctx.closePath();
     ctx.fillStyle = "rgba(255,255,255,.94)";
     ctx.fill();
 
-    traceCurve(ctx, smoothSeries(peakLevels, 10), w, baseY, peakAmp, 10);
+    traceCurve(ctx, smoothSeries(peakLevels, 5), w, baseY, peakAmp, 10);
     ctx.strokeStyle = "rgba(255,255,255,.96)";
     ctx.lineWidth = 1.5;
     ctx.lineJoin = "round";
     ctx.lineCap = "round";
-    ctx.shadowColor = "rgba(255,255,255,.28)";
-    ctx.shadowBlur = 3;
-    ctx.stroke();
     ctx.shadowBlur = 0;
+    ctx.stroke();
   }
 
   // 新增样式时实现 drawStyleN 并在此登记；未登记的值回退到样式 1。
@@ -386,7 +426,7 @@
       style2At = 0;
     }
     const bands = delayedBands(config);
-    const points = resample(bands, config.scale, config.style === "2" ? 512 : 72);
+    const points = resample(bands, config.scale, config.style === "2" ? 160 : 72);
     const sensitivity = clamp(config.sensitivity || 1, 0.1, 8);
     const renderer = STYLE_RENDERERS[config.style] || STYLE_RENDERERS["1"];
     renderer(ctx, points, w, h, sensitivity);
@@ -398,13 +438,19 @@
     ctx.fillRect(w * 0.04, h - 4, w * 0.92 * progress, 2);
   }
 
-  function loop() {
+  function loop(now = performance.now()) {
     frame = 0;
     if (!stage || !canvas) return;
+    // 30fps 足够频谱，能显著降低沉浸页 CPU，避免拖慢点击/拖动进度。
+    if (now - lastDrawAt < 33) {
+      frame = requestAnimationFrame(loop);
+      return;
+    }
+    lastDrawAt = now;
     const config = spectrumConfig();
     const data = api.getSpectrum?.() || [];
     history.push({ t: performance.now(), bands: Array.isArray(data) ? data.slice(0, 72) : [] });
-    if (history.length > 420) history.splice(0, history.length - 420);
+    if (history.length > 240) history.splice(0, history.length - 240);
     draw(config);
     frame = requestAnimationFrame(loop);
   }
@@ -445,13 +491,14 @@
       }
       resizeCanvas(config);
     }
-    if (!frame && !timer) frame = requestAnimationFrame(loop);
+    if (!frame) frame = requestAnimationFrame(loop);
   }
 
   function start() {
+    // 不再观察整个 body 的每次 DOM 更新：播放进度/歌词每帧变化会反复触发 ensure，
+    // 导致沉浸页输入卡顿。400ms 定时检查页面切换已经足够。
     observer?.disconnect();
-    observer = new MutationObserver(() => ensure());
-    observer.observe(document.body, { childList: true, subtree: true });
+    observer = null;
     timer = window.setInterval(ensure, 400);
     ensure();
   }
@@ -473,7 +520,7 @@
   }
 
   function onUnload(event) {
-    if (event?.detail?.id !== PLUGIN_ID) return;
+    if (!matchesPluginId(event?.detail?.id)) return;
     unload();
   }
 
@@ -481,10 +528,13 @@
     const msg = event?.data;
     if (!msg || typeof msg !== "object") return;
     if (msg.type === "pluginAssets" && Array.isArray(msg.assets)) {
-      if (!msg.assets.some((asset) => asset?.id === PLUGIN_ID)) unload();
+      const asset = msg.assets.find((item) => matchesPluginId(item?.id));
+      if (asset) activePluginId = asset.id;
+      else unload();
     }
     if (msg.type === "plugins" && Array.isArray(msg.items)) {
-      const item = msg.items.find((plugin) => plugin?.id === PLUGIN_ID);
+      const item = msg.items.find((plugin) => matchesPluginId(plugin?.id));
+      if (item) activePluginId = item.id;
       if (!item || !item.installed || !item.enabled) unload();
     }
   }
@@ -498,5 +548,11 @@
   window.addEventListener("resize", onResize);
   window.addEventListener("netease-spectrum-config", ensure);
   window.addEventListener("netease-plugin-settings", ensure);
-  start();
+  try {
+    start();
+  } catch (err) {
+    reportError(err?.message || err);
+  }
+  }
+  boot();
 })();

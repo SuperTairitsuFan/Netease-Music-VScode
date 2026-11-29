@@ -13,6 +13,7 @@ export interface PluginManifest {
   webview?: string;
   style?: string;
   author?: string;
+  host?: string;
   settings?: PluginSettingDefinition[];
 }
 
@@ -102,10 +103,47 @@ export class PluginManager {
       await this.ctx.globalState.update(INIT_KEY, true);
       await this.save();
     }
+    await this.migratePluginIds();
     await this.ensurePublic().catch(() => undefined);
   }
 
+  private async migratePluginIds(): Promise<void> {
+    let entries: string[] = [];
+    try {
+      entries = await fs.readdir(this.rootDir);
+    } catch {
+      return;
+    }
+    let changed = false;
+    for (const name of entries) {
+      if (name === "public" || name.startsWith("_")) continue;
+      const dir = path.join(this.rootDir, name);
+      let raw: any;
+      try {
+        raw = JSON.parse(await fs.readFile(path.join(dir, "plugin.json"), "utf8"));
+      } catch {
+        continue;
+      }
+      if (!raw || !raw.id || raw.id === name) continue;
+      const previous = String(raw.id);
+      raw.id = name;
+      if (!raw.name || raw.name === previous) raw.name = name;
+      await fs.writeFile(path.join(dir, "plugin.json"), `${JSON.stringify(raw, null, 2)}\n`, "utf8").catch(() => undefined);
+      if (this.state[previous]) {
+        this.state[name] = this.state[previous];
+        delete this.state[previous];
+      }
+      if (this.settings[previous]) {
+        this.settings[name] = this.settings[previous];
+        delete this.settings[previous];
+      }
+      changed = true;
+    }
+    if (changed) await this.save();
+  }
+
   async list(): Promise<PluginView[]> {
+    await this.migratePluginIds();
     const manifests = new Map<string, { manifest: PluginManifest; dir: string; builtin: boolean }>();
     for (const item of await this.scan(this.bundledDir, true)) manifests.set(item.manifest.id, item);
     for (const item of await this.scan(this.rootDir, false)) manifests.set(item.manifest.id, item);
@@ -128,13 +166,13 @@ export class PluginManager {
       .sort((a, b) => (a.builtin === b.builtin ? a.name.localeCompare(b.name, "zh-CN") : a.builtin ? -1 : 1));
   }
 
-  async runtimeAssets(): Promise<Array<{ id: string; dir: string; webview: string; style: string }>> {
-    const out: Array<{ id: string; dir: string; webview: string; style: string }> = [];
+  async runtimeAssets(): Promise<Array<{ id: string; version: string; dir: string; webview: string; style: string }>> {
+    const out: Array<{ id: string; version: string; dir: string; webview: string; style: string }> = [];
     for (const plugin of await this.list()) {
       if (!plugin.enabled) continue;
       const dir = path.join(this.rootDir, plugin.id);
       const manifest = await this.readManifest(dir);
-      if (manifest?.webview) out.push({ id: plugin.id, dir, webview: manifest.webview, style: manifest.style ?? "" });
+      if (manifest?.webview) out.push({ id: plugin.id, version: manifest.version, dir, webview: manifest.webview, style: manifest.style ?? "" });
     }
     return out;
   }
@@ -315,6 +353,17 @@ export class PluginManager {
     return list.find((item) => item.id === id)!;
   }
 
+  async hostEntries(): Promise<Array<{ id: string; dir: string; host: string }>> {
+    const out: Array<{ id: string; dir: string; host: string }> = [];
+    for (const plugin of await this.list()) {
+      if (!plugin.enabled) continue;
+      const dir = path.join(this.rootDir, plugin.id);
+      const manifest = await this.readManifest(dir);
+      if (manifest?.host) out.push({ id: plugin.id, dir, host: manifest.host });
+    }
+    return out;
+  }
+
   private async scan(dir: string, builtin: boolean): Promise<Array<{ manifest: PluginManifest; dir: string; builtin: boolean }>> {
     const out: Array<{ manifest: PluginManifest; dir: string; builtin: boolean }> = [];
     let entries: string[];
@@ -361,6 +410,7 @@ export class PluginManager {
         webview: raw.webview ? String(raw.webview) : "",
         style: raw.style ? String(raw.style) : "",
         author: raw.author ? String(raw.author) : "",
+        host: raw.host ? String(raw.host) : "",
         settings: [],
       };
       const settings = (raw as { settings?: unknown }).settings;

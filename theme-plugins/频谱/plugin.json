@@ -1,7 +1,7 @@
 {
   "id": "频谱",
   "name": "频谱",
-  "version": "1.0.7",
+  "version": "1.0.10",
   "description": "在沉浸歌词页底部显示 72 点频谱舞台，不改歌曲详情页布局。",
   "features": [
     "spectrum-theme"

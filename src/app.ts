@@ -70,7 +70,6 @@ import type {
   ComponentView,
   HostMessage,
   InitState,
-  ListenTogetherView,
   LocalTrackView,
   NativeStatusView,
   PageView,
@@ -152,20 +151,7 @@ export class App implements vscode.Disposable {
   private fontsLoaded = false;
   private playlistsLoaded = false;
   private activeNav = "recommend";
-  private listen: ListenTogetherView = { status: "idle" };
-  private listenPoll?: NodeJS.Timeout;
-  private listenRoomId = "";
-  private listenTrack?: Track;
-  private listenBase?: { trackId: number; progress: number; at: number; playing: boolean };
-  private listenCommand?: { targetSongId: number; formerSongId: number; clientSeq: number };
-  private listenList: number[] = [];
-  private listenQueue: Track[] = [];
-  private listenListKey = "";
-  private listenVersions: Array<{ userId: number; version: number }> = [];
-  private listenPlayMode = "ORDER_LOOP";
-  private listenForceSeek = false;
-  private listenLastProgress?: number;
-  private listenPending?: { targetSongId: number; at: number; trackName?: string; artists?: string };
+
   private listenFailedTrackId = 0;
   private listenRetryAt = 0;
   private currentPage: PageView = { kind: "recommend", title: "推荐", loading: true };
@@ -186,6 +172,10 @@ export class App implements vscode.Disposable {
   private readonly coverCache = new Map<number, string>();
   private readonly spectrumServer = new SpectrumServer();
   private readonly plugins: PluginManager;
+  private readonly pluginHosts = new Map<string, { deactivate?: () => void }>();
+  private readonly pluginCommands = new Map<string, (payload?: unknown) => Promise<void> | void>();
+  private readonly pluginCommandOwners = new Map<string, string>();
+  private readonly pluginSettingsListeners = new Set<(id: string) => void>();
   private spectrumSocket?: SpectrumSocketInfo;
   private localSpectrumActive = false;
   private resourceStatsCache?: { at: number; value: any };
@@ -259,20 +249,109 @@ export class App implements vscode.Disposable {
     void this.startSmtc();
   }
 
+  private async syncPluginHosts(): Promise<void> {
+    const entries = await this.plugins.hostEntries();
+    const wanted = new Set(entries.map((entry) => entry.id));
+    for (const [id, host] of this.pluginHosts) {
+      if (wanted.has(id)) continue;
+      try {
+        host.deactivate?.();
+      } catch (err) {
+        log.warn("plugin host deactivate failed", { id, error: String(err) });
+      }
+      for (const [command, owner] of this.pluginCommandOwners) {
+        if (owner !== id) continue;
+        this.pluginCommands.delete(command);
+        this.pluginCommandOwners.delete(command);
+      }
+      this.pluginHosts.delete(id);
+    }
+    for (const entry of entries) {
+      if (this.pluginHosts.has(entry.id)) continue;
+      try {
+        const file = path.join(entry.dir, entry.host);
+        try {
+          delete require.cache[require.resolve(file)];
+        } catch {}
+        const mod = require(file) as { activate?: (api: any) => void; deactivate?: () => void };
+        if (typeof mod.activate !== "function") continue;
+        const api = {
+          id: entry.id,
+          session: this.session,
+          player: this.player,
+          post: (message: unknown) => this.mainPanel.post(message as never),
+          toast: (message: string, kind: "info" | "success" | "error" = "info") => this.toast(message, kind),
+          log: (message: string, data?: unknown) => log.info(`plugin:${entry.id}: ${message}`, data),
+          registerCommand: (name: string, handler: (payload?: unknown) => Promise<void> | void) => {
+            this.pluginCommands.set(name, handler);
+            this.pluginCommandOwners.set(name, entry.id);
+          },
+          getPluginSettings: (id: string) => this.plugins.settingsMap()[id] ?? {},
+          onPluginSettings: (handler: (id: string) => void) => {
+            this.pluginSettingsListeners.add(handler);
+            return () => this.pluginSettingsListeners.delete(handler);
+          },
+          createStatusBarItem: (options: {
+            text: string;
+            tooltip?: string;
+            priority?: number;
+            onClick?: () => void;
+          }) => {
+            const item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, options.priority ?? 120.5);
+            item.text = options.text;
+            item.tooltip = options.tooltip;
+            let command: vscode.Disposable | undefined;
+            if (options.onClick) {
+              const commandId = `neteaseMusic.plugin.${entry.id}.${Math.random().toString(36).slice(2)}`;
+              command = vscode.commands.registerCommand(commandId, options.onClick);
+              item.command = commandId;
+            }
+            item.show();
+            return {
+              dispose: () => {
+                item.dispose();
+                command?.dispose();
+              },
+              setText: (text: string) => {
+                item.text = text;
+              },
+              setTooltip: (tooltip: string) => {
+                item.tooltip = tooltip;
+              },
+              show: () => item.show(),
+              hide: () => item.hide(),
+            };
+          },
+        };
+        mod.activate(api);
+        this.pluginHosts.set(entry.id, { deactivate: mod.deactivate });
+      } catch (err) {
+        log.warn("plugin host activate failed", { id: entry.id, error: String(err) });
+      }
+    }
+  }
+
   private async pluginAssetViews(): Promise<Array<{ id: string; script?: string; style?: string }>> {
     const assets = await this.plugins.runtimeAssets();
     return assets
-      .map((asset) => ({
-        id: asset.id,
-        script: asset.webview ? this.mainPanel.asWebviewUri(path.join(asset.dir, asset.webview)) : undefined,
-        style: asset.style ? this.mainPanel.asWebviewUri(path.join(asset.dir, asset.style)) : undefined,
-      }))
+      .map((asset) => {
+        const suffix = `?v=${encodeURIComponent(asset.version || "0")}`;
+        const script = asset.webview ? this.mainPanel.asWebviewUri(path.join(asset.dir, asset.webview)) : "";
+        const style = asset.style ? this.mainPanel.asWebviewUri(path.join(asset.dir, asset.style)) : "";
+        return {
+          id: asset.id,
+          version: asset.version,
+          script: script ? script + suffix : undefined,
+          style: style ? style + suffix : undefined,
+        };
+      })
       .filter((asset) => asset.script || asset.style);
   }
 
   private async pushPlugins(): Promise<void> {
+    await this.syncPluginHosts();
     const items = await this.plugins.list();
-    const enabled = await this.plugins.isFeatureEnabled("spectrum");
+    const enabled = (await this.plugins.isFeatureEnabled("spectrum")) || (await this.plugins.isFeatureEnabled("spectrum-theme"));
     this.broadcast({ type: "plugins", items });
     this.broadcast({ type: "pluginSettings", settings: this.plugins.settingsMap() });
     this.broadcast({ type: "pluginAssets", assets: await this.pluginAssetViews() });
@@ -622,6 +701,11 @@ export class App implements vscode.Disposable {
       }
       return;
     }
+    if (msg.type === "control" && (msg.action === "stop" || msg.action === "pause")) {
+      this.mainPanel.post(msg);
+      this.sidebar.post(msg);
+      return;
+    }
     if (
       msg.type === "control" ||
       msg.type === "nativeReady" ||
@@ -666,6 +750,11 @@ export class App implements vscode.Disposable {
   }
 
   async handleCommand(cmd: string, payload?: unknown, surface: WebviewSurface = "main"): Promise<void> {
+    const pluginCommand = this.pluginCommands.get(cmd);
+    if (pluginCommand) {
+      await pluginCommand(payload);
+      return;
+    }
     if (cmd !== "ready" && cmd !== "setVolume" && cmd !== "seek") log.info("command", { cmd, surface, id: (payload as any)?.id ?? (payload as any)?.track?.id });
     try {
       if (cmd === "ready") {
@@ -710,6 +799,7 @@ export class App implements vscode.Disposable {
 
   private async initState(): Promise<InitState> {
     await this.plugins.initialize();
+    await this.syncPluginHosts();
     const cfg = getConfig();
     return {
       player: this.player.state(),
@@ -725,7 +815,7 @@ export class App implements vscode.Disposable {
       sortPriority: cfg.list.sortPriority,
       immersive: cfg.immersive,
       spectrum: cfg.spectrum,
-      spectrumPluginEnabled: await this.plugins.isFeatureEnabled("spectrum"),
+      spectrumPluginEnabled: (await this.plugins.isFeatureEnabled("spectrum")) || (await this.plugins.isFeatureEnabled("spectrum-theme")),
       pluginAssets: await this.pluginAssetViews(),
       pluginSettings: this.plugins.settingsMap(),
       spectrumSocket: this.spectrumSocket,
@@ -753,7 +843,7 @@ export class App implements vscode.Disposable {
       account: this.session.accountInfo,
       plugins: await this.plugins.list(),
       pluginsDir: this.plugins.publicDir,
-      spectrumPluginEnabled: await this.plugins.isFeatureEnabled("spectrum"),
+      spectrumPluginEnabled: (await this.plugins.isFeatureEnabled("spectrum")) || (await this.plugins.isFeatureEnabled("spectrum-theme")),
       settings: this.settingsView(),
       qualityOptions: QUALITY_OPTIONS,
       components: (await this.components.list()).map((record) => this.components.toView(record)),
@@ -946,7 +1036,6 @@ export class App implements vscode.Disposable {
         active: this.activeNav,
         collapsed: getConfig().ui.panels,
         version: String(this.ctx.extension.packageJSON.version ?? "0.0.0"),
-        listen: this.listen,
       };
     }
     const account = this.session.accountInfo ?? this.sidebarCacheState?.account ?? null;
@@ -985,7 +1074,6 @@ export class App implements vscode.Disposable {
       active: this.activeNav,
       collapsed: getConfig().ui.panels,
       version: String(this.ctx.extension.packageJSON.version ?? "0.0.0"),
-      listen: this.listen,
       visible: getConfig().sidebar.visible,
       accountSet: getConfig().sidebar.accountSet,
     };
@@ -1281,7 +1369,6 @@ export class App implements vscode.Disposable {
         await this.ensureAudioHost();
         const track = payload.track as Track | undefined;
         if (!track) return;
-        if (await this.playInListenRoom(track)) break;
         const list = Array.isArray(payload.list) && payload.list.length ? (payload.list as Track[]) : undefined;
         const index = Number.isFinite(payload.index) ? Number(payload.index) : undefined;
         await this.player.playTrack(track, list, index, payload.source as any);
@@ -1307,7 +1394,6 @@ export class App implements vscode.Disposable {
         if (payload.track) this.player.playNext(payload.track as Track, payload.source as any);
         break;
       case "playPause":
-        if (await this.localListenControl("toggle")) break;
         await this.ensureAudioHost();
         await this.player.toggle();
         break;
@@ -1315,28 +1401,14 @@ export class App implements vscode.Disposable {
         await this.player.setVolume(Math.max(0, Math.min(100, Number(payload.value ?? 80))) / 100);
         break;
       case "next":
-        if (await this.localListenControl("next")) break;
         await this.player.next(true);
         break;
       case "previous":
-        if (await this.localListenControl("previous")) break;
         await this.player.previous();
         break;
       case "seek": {
         const target = Number(payload.value);
-        if (this.listen.status === "connected") {
-          const sent = await this.sendListenPlayCommand("PROGRESS", undefined, Math.round(target * 1000));
-          if (sent) {
-            this.listenBase = {
-              trackId: this.player.current?.id ?? 0,
-              progress: target,
-              at: Date.now(),
-              playing: this.player.state().playing,
-            };
-            this.listenLastProgress = target;
-          }
-        }
-        await this.player.seek(target);
+        if (Number.isFinite(target)) await this.player.seek(target);
         break;
       }
       case "volume":
@@ -1433,12 +1505,6 @@ export class App implements vscode.Disposable {
       }
       case "qualityPicker":
         await vscode.commands.executeCommand("neteaseMusic.qualityPicker");
-        break;
-      case "joinListen":
-        await this.joinListenTogether(String(payload.input ?? ""));
-        break;
-      case "leaveListen":
-        this.leaveListenTogether();
         break;
       case "sleepTimer":
         await this.pickSleepTimer();
@@ -1629,10 +1695,18 @@ export class App implements vscode.Disposable {
         if (!id || !key) return;
         try {
           await this.plugins.setSetting(id, key, payload.value);
+          for (const listener of this.pluginSettingsListeners) listener(id);
           await this.pushPlugins();
         } catch (err) {
           this.toast(`插件设置失败：${(err as Error).message}`, "error");
         }
+        break;
+      }
+      case "pluginAssetStatus": {
+        const id = String(payload.id ?? "");
+        const status = String(payload.status ?? "");
+        if (status === "error") log.warn("plugin asset load failed", { id, url: payload.url, message: payload.message });
+        else log.info("plugin asset loaded", { id, url: payload.url });
         break;
       }
       case "openPluginDocs": {
@@ -3055,339 +3129,6 @@ export class App implements vscode.Disposable {
     throw new Error("无法解析房间信息：请粘贴官方邀请链接，或 roomId + inviterId");
   }
 
-  private async joinListenTogether(input: string): Promise<void> {
-    if (!this.session.loggedIn) {
-      this.toast("请先登录网易云音乐", "error");
-      return;
-    }
-    try {
-      const { roomId, inviterId } = this.parseListenInvite(input);
-      this.listen = { status: "joining", roomId, inviterId, message: "正在接受邀请…" };
-      this.pushSidebar();
-      await this.session.client.acceptListenTogether(roomId, inviterId);
-      this.listenRoomId = roomId;
-      await this.refreshListenRoom();
-      this.scheduleListenPoll();
-      this.toast("已加入一起听房间", "success");
-    } catch (err) {
-      this.listen = { ...this.listen, status: "error", message: (err as Error).message };
-      this.pushSidebar();
-      this.toast(`加入一起听失败：${(err as Error).message}`, "error");
-    }
-  }
-
-  private async refreshListenRoom(): Promise<void> {
-    if (!this.listenRoomId) return;
-    const room = await this.session.client.listenTogetherRoom(this.listenRoomId);
-    const command = room.playCommand ?? {};
-    const trackId = Number(command.targetSongId ?? 0);
-    this.listenCommand = {
-      targetSongId: Number(command.targetSongId ?? 0),
-      formerSongId: Number(command.formerSongId ?? command.targetSongId ?? 0),
-      clientSeq: Number(command.clientSeq ?? 0),
-    };
-    if (this.listenPending && trackId === this.listenPending.targetSongId) {
-      this.listenPending = undefined;
-    }
-    if (this.listenPending && Date.now() - this.listenPending.at < 10000 && trackId !== this.listenPending.targetSongId) {
-      const local = this.player.current;
-      this.listen = {
-        status: "connected",
-        roomId: this.listenRoomId,
-        inviterId: this.listen.inviterId,
-        trackId: this.listenPending.targetSongId,
-        trackName: this.listenPending.trackName ?? local?.name,
-        artists: this.listenPending.artists ?? local?.artists?.map((artist) => artist.name).join(" / ") ?? "",
-        position: this.player.state().position,
-        playing: this.player.state().playing,
-        message: "已发起切歌，等待房间同步完成",
-      };
-      this.pushSidebar();
-      return;
-    }
-    const roomPlaylist = (room.playlist ?? {}) as any;
-    const candidateLists = [
-      roomPlaylist.displayList?.result,
-      roomPlaylist.displayList,
-      roomPlaylist.randomList,
-      roomPlaylist.list,
-      roomPlaylist.songList,
-    ].filter(Array.isArray);
-    const roomIds = candidateLists
-      .flat()
-      .map((item: any) => Number(typeof item === "object" ? item?.songId ?? item?.id : item))
-      .filter((id: number) => Number.isFinite(id) && id > 0);
-    this.listenList = [...new Set(roomIds)];
-    this.listenVersions = (room.playlist?.version ?? []).map((item) => ({ userId: Number(item.userId), version: Number(item.version) }));
-    this.listenPlayMode = String(room.playlist?.playMode ?? "ORDER_LOOP");
-    const listKey = this.listenList.join(",");
-    if (listKey && listKey !== this.listenListKey) {
-      this.listenListKey = listKey;
-      try {
-        this.listenQueue = await this.session.client.songDetail(this.listenList);
-      } catch {
-        this.listenQueue = [];
-      }
-    }
-    for (const localTrack of this.player.getQueue()) {
-      if (!this.listenQueue.some((item) => item.id === localTrack.id)) this.listenQueue.push(localTrack);
-    }
-
-    let trackName = "";
-    let artists = "";
-    let track = this.listenTrack?.id === trackId
-      ? this.listenTrack
-      : this.listenQueue.find((item) => item.id === trackId);
-    if (trackId && !track) {
-      try {
-        track = (await this.session.client.songDetail([trackId]))[0];
-        this.listenTrack = track;
-      } catch {
-        /* metadata is optional */
-      }
-    }
-    const targetSongName = String((command as any).targetSongName ?? (command as any).songName ?? "").trim();
-    if (!track && targetSongName) {
-      try {
-        const found = await this.session.client.search(targetSongName, "song", 1, 0);
-        track = found.songs[0];
-        if (track) this.listenTrack = track;
-      } catch {
-        /* name fallback is best effort */
-      }
-    }
-    if (track) {
-      trackName = track.name;
-      artists = track.artists?.map((artist) => artist.name).join(" / ") ?? "";
-    }
-    const baseProgress = Number(command.progress ?? 0) / 1000;
-    const rawStatus = command.playStatus;
-    const playing =
-      rawStatus === 2 ||
-      String(rawStatus ?? "") === "2" ||
-      String(rawStatus ?? "").toUpperCase().startsWith("PLAY");
-    const now = Date.now();
-    const progressDelta = this.listenLastProgress === undefined ? 0 : Math.abs(baseProgress - this.listenLastProgress);
-    const rawProgressChanged = progressDelta > 0.25;
-    this.listenLastProgress = baseProgress;
-    if (
-      !this.listenBase ||
-      this.listenBase.trackId !== trackId ||
-      this.listenBase.playing !== playing ||
-      rawProgressChanged
-    ) {
-      if (progressDelta > 2.5) this.listenForceSeek = true;
-      this.listenBase = { trackId, progress: baseProgress, at: now, playing };
-    }
-    const target = baseProgress + (playing ? (now - this.listenBase.at) / 1000 : 0);
-    if (track) {
-      if (this.listenFailedTrackId === track.id && Date.now() < this.listenRetryAt) {
-        this.listen = {
-          status: "connected",
-          roomId: this.listenRoomId,
-          inviterId: this.listen.inviterId,
-          trackId: trackId || undefined,
-          trackName: trackName || (trackId ? `歌曲 ${trackId}` : undefined),
-          artists,
-          position: target,
-          playing,
-          message: "目标歌曲暂时不可用，已暂停自动切歌，稍后重试",
-        };
-        this.pushSidebar();
-        return;
-      }
-      try {
-        await this.syncListenPlayback(track, target, playing);
-      } catch (err) {
-        this.listenFailedTrackId = track.id;
-        this.listenRetryAt = Date.now() + 15000;
-        this.listen = {
-          status: "connected",
-          roomId: this.listenRoomId,
-          inviterId: this.listen.inviterId,
-          trackId,
-          trackName: trackName || track.name,
-          artists,
-          position: target,
-          playing,
-          message: `无法播放「${track.name}」，已暂停自动切歌：${(err as Error).message}`,
-        };
-        this.pushSidebar();
-        return;
-      }
-    }
-    this.listen = {
-      status: "connected",
-      roomId: this.listenRoomId,
-      inviterId: this.listen.inviterId,
-      trackId: trackId || undefined,
-      trackName: trackName || (trackId ? `歌曲 ${trackId}` : undefined),
-      artists,
-      position: target,
-      playing,
-      message: "手机端需保持一起听页面活跃",
-    };
-    this.pushSidebar();
-  }
-
-  private async playInListenRoom(track: Track): Promise<boolean> {
-    if (this.listen.status !== "connected" || !this.listenRoomId) return false;
-    try {
-      if (!this.listenList.includes(track.id)) {
-        const userId = Number(this.session.accountInfo?.userId ?? 0);
-        const versions = this.listenVersions.map((item) => ({ ...item }));
-        const mine = versions.find((item) => item.userId === userId);
-        if (mine) mine.version += 1;
-        else versions.push({ userId, version: 1 });
-        const anchorSong = this.listenCommand?.targetSongId ?? track.id;
-        const anchorIndex = Math.max(0, this.listenList.indexOf(anchorSong));
-        const display = [...this.listenList.map(String)];
-        if (!display.includes(String(track.id))) display.push(String(track.id));
-        await this.session.client.listenTogetherListCommand(this.listenRoomId, {
-          commandType: "ADD",
-          version: versions,
-          anchorSongId: "",
-          anchorPosition: -1,
-          randomList: display,
-          displayList: display,
-        });
-        this.listenVersions = versions;
-        this.listenList = [...this.listenList, track.id];
-        this.listenQueue = [...this.listenQueue, track];
-        await new Promise((resolve) => setTimeout(resolve, 1500));
-      }
-      if (!(await this.sendListenPlayCommand("GOTO", track.id))) return false;
-      const queue = [...(this.listenQueue.length ? this.listenQueue : [track])];
-      let index = queue.findIndex((item) => item.id === track.id);
-      if (index < 0) {
-        queue.push(track);
-        index = queue.length - 1;
-      }
-      await this.player.playTrack(track, queue, index);
-      return true;
-    } catch (err) {
-      this.toast(`一起听选歌失败：${(err as Error).message}`, "error");
-      return false;
-    }
-  }
-
-  private async sendListenPlayCommand(commandType: "PLAY" | "PAUSE" | "GOTO" | "PROGRESS", targetSongId?: number, positionMs?: number): Promise<boolean> {
-    if (this.listen.status !== "connected" || !this.listenRoomId) return false;
-    const previous = this.listenCommand;
-    const target = targetSongId ?? previous?.targetSongId ?? this.player.current?.id ?? 0;
-    if (!target) return false;
-    const former = previous?.formerSongId || target;
-    const clientSeq = (previous?.clientSeq ?? 0) + 1;
-    const base = {
-      commandType,
-      progress: commandType === "GOTO" ? 0 : Math.round(positionMs ?? this.player.state().position * 1000),
-      formerSongId: String(former),
-      targetSongId: String(target),
-      clientSeq,
-    };
-    const payloads = commandType === "GOTO"
-      ? [{ ...base, playStatus: 2 }, { ...base, playStatus: "PLAY" }]
-      : [
-          { ...base, playStatus: commandType === "PAUSE" ? 1 : 2 },
-          { ...base, playStatus: commandType === "PAUSE" ? "PAUSE" : "PLAY" },
-        ];
-    let lastError: unknown;
-    for (const command of payloads) {
-      try {
-        await this.session.client.listenTogetherPlayCommand(this.listenRoomId, command);
-        this.listenCommand = { targetSongId: target, formerSongId: former, clientSeq };
-        if (commandType === "GOTO") {
-          const queued = this.listenQueue.find((item) => item.id === target) ?? this.player.current;
-          this.listenPending = {
-            targetSongId: target,
-            at: Date.now(),
-            trackName: queued?.name,
-            artists: queued?.artists?.map((artist) => artist.name).join(" / "),
-          };
-        }
-        return true;
-      } catch (err) {
-        lastError = err;
-      }
-    }
-    this.toast(`一起听控制失败：${(lastError as Error)?.message ?? "未知错误"}`, "error");
-    return false;
-  }
-
-  private async localListenControl(action: "toggle" | "next" | "previous"): Promise<boolean> {
-    if (this.listen.status !== "connected") return false;
-    if (action === "toggle") {
-      const playing = this.player.state().playing;
-      const sent = await this.sendListenPlayCommand(playing ? "PAUSE" : "PLAY");
-      if (sent) {
-        if (playing) await this.player.pause();
-        else await this.player.resume();
-      }
-      return sent;
-    }
-    const current = this.listenCommand?.targetSongId ?? this.player.current?.id ?? 0;
-    if (!current || !this.listenList.length) return false;
-    const index = this.listenList.indexOf(current);
-    if (index < 0) return false;
-    const next = action === "next"
-      ? (index + 1) % this.listenList.length
-      : (index - 1 + this.listenList.length) % this.listenList.length;
-    return this.sendListenPlayCommand("GOTO", this.listenList[next]);
-  }
-
-  private async syncListenPlayback(track: Track, target: number, playing: boolean): Promise<void> {
-    const current = this.player.current;
-    if (!current || current.id !== track.id) {
-      const queue = [...(this.listenQueue.length ? this.listenQueue : [track])];
-      let index = queue.findIndex((item) => item.id === track.id);
-      if (index < 0) {
-        queue.push(track);
-        index = queue.length - 1;
-      }
-      this.listenQueue = queue;
-      await this.player.playTrack(track, queue, index);
-      if (!playing) await this.player.pause();
-      if (target > 0.5) await this.player.seek(target);
-      return;
-    }
-    if (playing && !this.player.isPlaying) await this.player.resume();
-    if (!playing && this.player.isPlaying) await this.player.pause();
-    const state = this.player.state();
-    if (!state.loading && (this.listenForceSeek || Math.abs(state.position - target) > 1.5)) {
-      log.info("listen seek", { target, local: state.position, force: this.listenForceSeek });
-      this.listenForceSeek = false;
-      await this.player.seek(target);
-    }
-  }
-
-  private scheduleListenPoll(): void {
-    if (this.listenPoll) clearTimeout(this.listenPoll);
-    if (this.listen.status !== "connected") return;
-    this.listenPoll = setTimeout(async () => {
-      try {
-        await this.refreshListenRoom();
-      } catch (err) {
-        this.listen = { ...this.listen, message: `同步中断：${(err as Error).message}` };
-        this.pushSidebar();
-      }
-      this.scheduleListenPoll();
-    }, 1000);
-  }
-
-  private leaveListenTogether(): void {
-    if (this.listenPoll) clearTimeout(this.listenPoll);
-    this.listenPoll = undefined;
-    this.listenRoomId = "";
-    this.listenTrack = undefined;
-    this.listenBase = undefined;
-    this.listenQueue = [];
-    this.listenListKey = "";
-    this.listenList = [];
-    this.listenVersions = [];
-    this.listen = { status: "idle" };
-    this.pushSidebar();
-  }
-
   private async setDownloadQuality(quality: string): Promise<void> {
     await vscode.workspace
       .getConfiguration("neteaseMusic")
@@ -4100,17 +3841,14 @@ private async pickPlaybackRate(): Promise<void> {
       await this.player.pause();
     });
     register("neteaseMusic.playPause", async () => {
-      if (await this.localListenControl("toggle")) return;
       if (this.player.state().output.kind === "none") await this.ensureAudioHost();
       await this.player.toggle();
     });
     register("neteaseMusic.next", async () => {
-      if (await this.localListenControl("next")) return;
       if (this.player.state().output.kind === "none") await this.ensureAudioHost();
       await this.player.next(true);
     });
     register("neteaseMusic.previous", async () => {
-      if (await this.localListenControl("previous")) return;
       if (this.player.state().output.kind === "none") await this.ensureAudioHost();
       await this.player.previous();
     });
@@ -4558,7 +4296,6 @@ private async pickPlaybackRate(): Promise<void> {
   }
 
   dispose(): void {
-    if (this.listenPoll) clearTimeout(this.listenPoll);
     if (this.friendPoll) clearInterval(this.friendPoll);
     this.stopQr();
     this.smtc?.stop();

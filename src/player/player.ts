@@ -8,6 +8,7 @@ import { audioCacheDir, QUALITY_LABELS } from "../config";
 import type { LyricPayload, SongUrlResult, Track } from "../api/types";
 import type { HostMessage, LoadRequest, NativeFormatView, OutputView, PlaybackSource, PlayerState, WebviewMessage } from "../protocol";
 import { downloadToFile, downloadToGrowingFile } from "../download/fetcher";
+import { readFlacSeekInfo } from "./flacSeek";
 import { log } from "../util/logger";
 import type { AudioFormat, ComponentStore } from "./components";
 import { EngineError, NativeEngineSession } from "./nativeEngine";
@@ -82,7 +83,11 @@ export class PlayerService implements vscode.Disposable {
   private preload?: { songId: number; quality: string; filePath: string; resolved: SongUrlResult };
   private preloadPromise?: Promise<void>;
   private preloadingSongId = 0;
-  private growing?: { finalPath: string; partPath: string; donePath: string; promise: Promise<void> };
+  private growing?: { finalPath: string; partPath: string; donePath: string; promise: Promise<void>; total?: number; controller?: AbortController };
+  private rangeSeekFiles: string[] = [];
+  private rangeSeekController?: AbortController;
+  private rangeSeekGeneration = 0;
+  private seekToken = 0;
   private keepGrowing = false;
   private cachedWebAudio = false;
   private webAudioRetried = false;
@@ -600,11 +605,147 @@ export class PlayerService implements vscode.Disposable {
     this.emit();
   }
 
+  private cancelGrowingDownload(): void {
+    const growing = this.growing;
+    if (!growing) return;
+    growing.controller?.abort();
+    this.growing = undefined;
+  }
+
+  private cleanupRangeSeekFiles(): void {
+    this.rangeSeekController?.abort();
+    this.rangeSeekController = undefined;
+    this.rangeSeekGeneration += 1;
+    for (const file of this.rangeSeekFiles) {
+      void fs.rm(file, { force: true }).catch(() => undefined);
+      void fs.rm(file + ".done", { force: true }).catch(() => undefined);
+    }
+    this.rangeSeekFiles = [];
+  }
+
+  private async tryRangeSeek(target: number): Promise<boolean> {
+    const source = this.nativeFilePath;
+    const url = this.currentResolved?.url;
+    const entryPath = this.nativeEntryPath;
+    const backend = this.nativeBackend;
+    if (!source || !url || !entryPath) return false;
+    if (!source.endsWith(".part") && !source.endsWith(".flac")) return false;
+    const info = await readFlacSeekInfo(source).catch(() => null);
+    if (!info || !info.points.length) return false;
+    const targetSample = Math.max(0, Math.floor(target * info.sampleRate));
+    let index = 0;
+    for (let i = 0; i < info.points.length; i += 1) {
+      if (info.points[i].sample > targetSample) break;
+      index = i;
+    }
+    const point = info.points[index];
+    const next = info.points[index + 1];
+    const startOffset = info.metadataEnd + point.offset;
+    // Download through the next seekpoint so every frame up to the requested
+    // position is present before the native decoder starts.
+    const required = Math.max(512 * 1024, next ? next.offset - point.offset + 256 * 1024 : 2 * 1024 * 1024);
+    this.cleanupRangeSeekFiles();
+    const generation = ++this.rangeSeekGeneration;
+    const controller = new AbortController();
+    this.rangeSeekController = controller;
+    const seekPath = `${source}.seek-${Date.now()}.part`;
+    const donePath = `${seekPath}.done`;
+    this.rangeSeekFiles.push(seekPath);
+    const sourceHandle = await fs.open(source, "r").catch(() => null);
+    if (!sourceHandle) return false;
+    const header = Buffer.alloc(info.metadataEnd);
+    try {
+      const { bytesRead } = await sourceHandle.read(header, 0, header.length, 0);
+      if (bytesRead < info.metadataEnd) return false;
+    } finally {
+      await sourceHandle.close().catch(() => undefined);
+    }
+    this.cancelGrowingDownload();
+    this.post({ type: "control", action: "stop" });
+    const handle = await fs.open(seekPath, "w").catch(() => null);
+    if (!handle) return false;
+    try {
+      await handle.write(header, 0, header.length, 0);
+    } finally {
+      await handle.close().catch(() => undefined);
+    }
+    const response = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        Range: `bytes=${startOffset}-`,
+        Referer: "https://music.163.com/",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
+      },
+    }).catch(() => null);
+    if (!response || response.status !== 206 || !response.body) {
+      if (generation === this.rangeSeekGeneration) this.cleanupRangeSeekFiles();
+      return false;
+    }
+    const reader = response.body.getReader();
+    const file = await fs.open(seekPath, "r+");
+    let received = 0;
+    let started = false;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (generation !== this.rangeSeekGeneration) return false;
+        if (done) break;
+        await file.write(value, 0, value.length, startOffset + received);
+        received += value.length;
+        if (!started && received >= required) {
+          started = true;
+          await this.startStreamNative(entryPath, seekPath, backend, target, true, donePath);
+          this.emit();
+        }
+      }
+      await fs.writeFile(donePath, "done");
+      if (!started) {
+        await this.startStreamNative(entryPath, seekPath, backend, target, true, donePath);
+        this.emit();
+      }
+      return true;
+    } catch (err) {
+      log.warn("range seek failed", (err as Error).message);
+      if (generation === this.rangeSeekGeneration) this.cleanupRangeSeekFiles();
+      return false;
+    } finally {
+      await file.close().catch(() => undefined);
+    }
+  }
+
+  private async waitForSeekData(target: number): Promise<void> {
+    const growing = this.growing;
+    if (!growing || !growing.total || !growing.total) return;
+    const fraction = Math.min(1, target / Math.max(1, this.duration));
+    const needed = growing.total * Math.max(0.02, fraction);
+    for (let i = 0; i < 600; i += 1) {
+      const size = await fs.stat(growing.partPath).then((s) => s.size).catch(() => 0);
+      if (size >= needed) return;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+
   async seek(seconds: number): Promise<void> {
     if (!this.currentSong) return;
+    const token = ++this.seekToken;
+    // Debounce pointer dragging: only the last requested position may start a
+    // native/Range seek. Earlier requests are cancelled before they can abort
+    // the new Range download.
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    if (token !== this.seekToken) return;
     const target = Math.max(0, Math.min(seconds, this.duration || seconds));
     this.position = target;
     if (this.nativeSession) {
+      // A previous WebAudio element may still be alive in the other webview.
+      // Stop both audio hosts before seeking the native session.
+      this.post({ type: "control", action: "stop" });
+      // While the FLAC is still growing, use SEEKTABLE + Range directly. This
+      // avoids waiting for the native seek request to time out and avoids
+      // asking dr_flac for bytes that are not on disk yet.
+      if (this.nativeFilePath && (this.nativeFilePath.endsWith(".part") || this.nativeFilePath.endsWith(".flac")) && await this.tryRangeSeek(target)) {
+        this.emit();
+        return;
+      }
       // The first play may still be growing the file even though the download
       // has already finished. Finalize it before seeking so the persistent
       // native process can seek inside a complete file.
@@ -624,7 +765,8 @@ export class PlayerService implements vscode.Disposable {
           this.keepGrowing = true;
         }
       }
-      if (this.getConfig().output.persistentSeek && this.nativeFilePath) {
+      const session = this.nativeSession;
+      if (this.getConfig().output.persistentSeek && this.nativeFilePath && session) {
         this.position = target;
         this.nativeStartPosition = target;
         this.nativeReceivedFrames = 0;
@@ -632,7 +774,7 @@ export class PlayerService implements vscode.Disposable {
         this.nativeSeeking = true;
         let seeked = true;
         try {
-          await this.nativeSession.seek(target * 1000);
+          await session.seek(target * 1000);
         } catch (err) {
           seeked = false;
           log.warn("native persistent seek failed", String(err));
@@ -640,6 +782,10 @@ export class PlayerService implements vscode.Disposable {
           this.nativeSeeking = false;
         }
         if (!seeked) {
+          if (await this.tryRangeSeek(target)) {
+            this.emit();
+            return;
+          }
           await this.stopNative();
           if (this.nativeFilePath && this.nativeEntryPath) {
             try {
@@ -650,6 +796,7 @@ export class PlayerService implements vscode.Disposable {
               log.warn("native seek restart failed", String(err));
             }
           }
+          await this.waitForSeekData(target);
           await this.startNativePlayback(this.currentSong, target);
           return;
         }
@@ -664,6 +811,11 @@ export class PlayerService implements vscode.Disposable {
           log.warn("native seek fast path failed, retrying full start", String(err));
         }
       }
+      if (await this.tryRangeSeek(target)) {
+        this.emit();
+        return;
+      }
+      await this.waitForSeekData(target);
       await this.startNativePlayback(this.currentSong, target);
       return;
     }
@@ -823,7 +975,11 @@ export class PlayerService implements vscode.Disposable {
     this.trialEnd = 0;
     this.recordRecent(song);
     this.emit();
+    // Stop whichever webview audio element still owns the previous song before
+    // switching between native and WebAudio backends.
+    this.post({ type: "control", action: "stop" });
     await this.stopNative();
+    this.cleanupRangeSeekFiles();
 
     if (song.localPath) {
       const localUri = this.resourceUriFn?.(song.localPath) ?? "";
@@ -1137,6 +1293,7 @@ export class PlayerService implements vscode.Disposable {
     const growingState = this.growing;
     this.growing = undefined;
     await this.stopNative();
+    await NativeEngineSession.stopAll();
     this.growing = growingState;
     const cfg = this.getConfig();
     const exclusive = backend === "asio" ? true : cfg.output.bitPerfect || cfg.output.exclusive;
@@ -1232,8 +1389,12 @@ export class PlayerService implements vscode.Disposable {
     }
     await fs.rm(donePath, { force: true }).catch(() => undefined);
     await fs.rm(partPath, { force: true }).catch(() => undefined);
-    const promise = downloadToGrowingFile(resolved.url!, partPath, donePath, {
+    const controller = new AbortController();
+    const growing = { finalPath, partPath, donePath, promise: Promise.resolve(), total: 0, controller };
+    growing.promise = downloadToGrowingFile(resolved.url!, partPath, donePath, {
+      signal: controller.signal,
       onProgress: (p) => {
+        if (p.total) growing.total = p.total;
         if (token !== this.playToken) return;
         this.preparing = p.total ? Math.min(99, Math.round((p.received / p.total) * 100)) : 0;
         this.emit(false);
@@ -1241,7 +1402,7 @@ export class PlayerService implements vscode.Disposable {
     })
       .then(() => undefined)
       .catch((err) => log.warn("growing download failed", (err as Error).message));
-    this.growing = { finalPath, partPath, donePath, promise };
+    this.growing = growing;
     for (let i = 0; i < 150; i += 1) {
       const size = await fs.stat(partPath).then((s) => s.size).catch(() => 0);
       if (size > 64 * 1024) break;
